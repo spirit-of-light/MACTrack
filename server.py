@@ -18,6 +18,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pypdf
 
+import sources.session
+import sources.sync
+
 HERE = Path(__file__).resolve().parent
 ADDR = ("127.0.0.1", 8000)
 # The one web origin allowed to read and edit through the page routes (MACTrack-web's default).
@@ -524,6 +527,31 @@ def store_outline(db, course, categories):
         c.close()
 
 
+def store_outline_file(db, course, data, ctype):
+    """Store an outline PDF or DOCX file, as POST /api/outline does with a file body. Raises ValueError."""
+    kind = "PDF" if ctype == "application/pdf" else "DOCX"
+    cats = outline_categories(pdf_text(data) if kind == "PDF" else docx_text(data))
+    if not cats:
+        raise ValueError(f"no `<Name> ... NN%` lines found in the {kind}")
+    store_outline(db, course, cats)
+
+
+def run_sync(db, cookies=None, session_path=None, transport=None, now=None):
+    """Sync avenue, crowdmark and childsmath into db in this process, with no HTTP request to this
+    server (spec MCT-001 AC30). Return {source: status}.
+
+    cookies is a sources.session.SessionSource; None gives the qutebrowser store. session_path None
+    gives session.json in the state directory. transport and now are for the tests."""
+    db = str(db)
+    return sources.sync.run(
+        cookies if cookies is not None else sources.session.QutebrowserSource(),
+        ingest=lambda body: ingest(db, body),
+        store_categories=lambda course, categories: store_outline(db, course, categories),
+        outline_file=lambda course, data, ctype: store_outline_file(db, course, data, ctype),
+        session_path=session_path, transport=transport, now=now,
+    )
+
+
 def ensure_token(path):
     """Write a random token unless the file holds one already; return the token."""
     try:
@@ -648,11 +676,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path == "/api/outline" and ctype in ("application/pdf", DOCX):
                 course = parse_qs(url.query).get("course", [""])[0]
-                kind = "PDF" if ctype == "application/pdf" else "DOCX"
-                cats = outline_categories(pdf_text(data) if kind == "PDF" else docx_text(data))
-                if not cats:
-                    raise ValueError(f"no `<Name> ... NN%` lines found in the {kind}")
-                store_outline(self.server.db, course, cats)
+                store_outline_file(self.server.db, course, data, ctype)
             else:
                 body = json.loads(data)
                 if not isinstance(body, dict):

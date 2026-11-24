@@ -3,8 +3,10 @@
 Plain `assert` functions named test_*; the runner below calls each one,
 prints `FAIL <name>: <exception>` per failure and exits 1 if any fail.
 """
+import atexit
 import io
 import json
+import os
 import re
 from datetime import datetime
 import shutil
@@ -22,18 +24,30 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
+# AC60: for the full run, the default cookie store is an absent file, and the state directory is in a
+# temporary directory. Thus no test reads the real qutebrowser store or the real state directory by
+# accident. A test that needs other values sets them with env(), which puts these values back.
+TEST_HOME = Path(tempfile.mkdtemp(prefix="mactrack-test-"))
+os.environ["MACTRACK_COOKIES"] = str(TEST_HOME / "absent" / "Cookies")
+os.environ["XDG_STATE_HOME"] = str(TEST_HOME / "state")
+atexit.register(shutil.rmtree, TEST_HOME, ignore_errors=True)
+
 
 class Running:
-    """Run a copy of server.py as `python server.py` in a temp dir,
-    so token.txt and the DB land there and never in the repo."""
+    """Run a copy of server.py and sources/ as `python server.py` in a temp dir,
+    so token.txt and the DB land there and never in the repo. The process gets an absent
+    cookie store and a temporary state directory (AC60), so a sync in it sends no request."""
 
     def __init__(self, token=None):
         import server  # noqa: F401  (fails with ModuleNotFoundError until server.py exists)
 
         self.dir = Path(tempfile.mkdtemp())
         shutil.copy(server.__file__, self.dir / "server.py")
+        shutil.copytree(ROOT / "sources", self.dir / "sources", ignore=shutil.ignore_patterns("__pycache__"))
         if token is not None:
             (self.dir / "token.txt").write_text(token)
+        self.env = {**os.environ, "MACTRACK_COOKIES": str(self.dir / "absent" / "Cookies"),
+                    "XDG_STATE_HOME": str(self.dir / "state")}
 
     def __enter__(self):
         import socket
@@ -43,7 +57,7 @@ class Running:
                 shutil.rmtree(self.dir, ignore_errors=True)
                 raise AssertionError("port 8000 already in use (another server.py running?) - stop it and rerun")
         self.proc = subprocess.Popen(
-            [sys.executable, "server.py"], cwd=self.dir,
+            [sys.executable, "server.py"], cwd=self.dir, env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         deadline = time.time() + 10
@@ -4635,6 +4649,393 @@ def test_html_forms():
         {"action": "https://avenue.mcmaster.ca/b", "method": "get", "inputs": []},
     ], html.forms(page, url)
     assert html.forms("<p>none</p>", url) == []
+
+
+# ---- Spec MCT-001 Step 9: the sync without replay, and the server.py connection --------------------
+# Each sync uses a synthetic cookie store, a temporary DB and session.json, and FakeWeb (AC60).
+
+SYNC_ROWS = [{"host": "avenue.cllmcmaster.ca", "name": "d2lSessionVal", "value": "fake-avenue"},
+             {"host": "app.crowdmark.com", "name": "cm_session", "value": "fake-crowdmark"},
+             {"host": "www.childsmath.ca", "name": "PHPSESSID", "value": "fake-childsmath"}]
+
+
+def sync_web(**replace):
+    """The answers of all three sources and of the deferred Simple Syllabus docs of childsmath.
+    replace maps a full URL to another GET reply."""
+    routes = {**avenue_web().routes, **crowdmark_web().routes, **childsmath_web().routes}
+    for code in ("zz99abc", "yy11def"):
+        routes[("GET", f"{SS}/api2/doc-full-page-get?code={code}")] = json_reply(SS_DOC_JSON)
+    routes.update({("GET", url): reply for url, reply in replace.items()})
+    return FakeWeb(routes)
+
+
+class sync_env:
+    """A temporary directory with a cookie store (Cookies), a DB (tracker.db) and a session.json path."""
+
+    def __init__(self, rows=SYNC_ROWS):
+        self.rows = rows
+
+    def __enter__(self):
+        import server
+
+        self.dir = Path(tempfile.mkdtemp())
+        self.store = cookie_store(self.dir / "Cookies", self.rows) if self.rows is not None else self.dir / "Cookies"
+        self.db = self.dir / "tracker.db"
+        with sqlite3.connect(self.db) as c:
+            c.executescript(server.SCHEMA)
+        self.session = self.dir / "session.json"
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def run(self, web, session=True, store=None):
+        """Run server.run_sync() with FakeWeb. Give (statuses, log text)."""
+        import server
+        from sources.session import QutebrowserSource
+
+        with capture_log() as log:
+            out = server.run_sync(self.db, QutebrowserSource(str(store or self.store)),
+                                  session_path=str(self.session) if session else None, transport=web, now=NOW)
+        text = log.text()
+        assert "FakeWeb" not in text and "AssertionError" not in text, text
+        return out, text
+
+    def status(self):
+        with sqlite3.connect(self.db) as c:
+            return {s: (st, err) for s, st, err in c.execute("SELECT source, status, error FROM status")}
+
+    def sids(self, source):
+        with sqlite3.connect(self.db) as c:
+            return sorted(r[0] for r in c.execute("SELECT source_id FROM items WHERE source = ?", (source,)))
+
+    def weights(self, code):
+        with sqlite3.connect(self.db) as c:
+            row = c.execute("SELECT weights FROM courses WHERE code = ?", (code,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
+
+def expected_sids():
+    """The source_id values that each fetcher gives for sync_web() with no change."""
+    from sources import childsmath, crowdmark
+    from sources.client import Client
+
+    cm = crowdmark.fetch(Client(transport=crowdmark_web()))["items"]
+    chm = childsmath.fetch(Client(transport=childsmath_web()))["items"]
+    return {"avenue": sorted(str(i["source_id"]) for i in av_items()),
+            "crowdmark": sorted(str(i["source_id"]) for i in cm),
+            "childsmath": sorted(str(i["source_id"]) for i in chm)}
+
+
+ALL_OK = {"avenue": "ok", "crowdmark": "ok", "childsmath": "ok"}
+
+
+# AC1 — server.py imports the sources package, and sources/ never imports server.py
+def test_server_imports_sources():
+    import ast
+
+    import server
+    import sources
+    import sources.sync
+
+    assert server.sources is sources and server.sources.sync is sources.sync
+    tree = ast.parse((ROOT / "server.py").read_text())
+    names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+    assert "sources.sync" in names and "sources.session" in names, names
+    assert callable(server.run_sync)
+    for f in sorted((ROOT / "sources").glob("*.py")):
+        for node in ast.walk(ast.parse(f.read_text(), str(f))):
+            mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                    else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            assert not any(m.split(".")[0] == "server" for m in mods), (f.name, mods)
+
+
+# AC60 harness part — the full run and each Running copy use an absent store and a temporary state directory
+def test_harness_no_real_store():
+    home = Path.home()
+    for env_ in (os.environ, None):
+        if env_ is None:
+            r = Running()
+            try:
+                env_ = r.env
+                assert (r.dir / "sources" / "sync.py").is_file(), "Running did not copy sources/"
+                assert not (r.dir / "sources" / "__pycache__").exists()
+                assert Path(env_["MACTRACK_COOKIES"]).is_relative_to(r.dir)
+                assert Path(env_["XDG_STATE_HOME"]).is_relative_to(r.dir)
+            finally:
+                shutil.rmtree(r.dir, ignore_errors=True)
+        cookies, state = Path(env_["MACTRACK_COOKIES"]), Path(env_["XDG_STATE_HOME"])
+        assert cookies.is_absolute() and not cookies.exists(), cookies
+        assert state.is_absolute() and not state.is_relative_to(home / ".local"), state
+        assert not cookies.is_relative_to(home / ".local"), cookies
+
+
+# AC9, AC10 — a store that cannot be read: each source gets `error` with the cause, and no request goes out
+def test_sync_store_unreadable():
+    with sync_env() as s:
+        cases = [("absent", s.dir / "absent" / "Cookies")]
+        folder = s.dir / "folder"
+        folder.mkdir()
+        cases.append(("unreadable", folder))
+        other = s.dir / "other.db"
+        with sqlite3.connect(other) as c:
+            c.execute("CREATE TABLE logins(origin_url TEXT)")
+        cases.append(("unknown schema", other))
+        cases.append(("locked", s.store))
+        for cause, path in cases:
+            web = sync_web()
+            writer = sqlite3.connect(s.store, isolation_level=None)
+            try:
+                if cause == "locked":
+                    writer.execute("BEGIN EXCLUSIVE")
+                start = time.monotonic()
+                out, text = s.run(web, store=path)
+                spent = time.monotonic() - start
+            finally:
+                if writer.in_transaction:
+                    writer.execute("ROLLBACK")
+                writer.close()
+            message = f"browser cookie store could not be read: {cause}"
+            assert out == {k: "error" for k in ALL_OK}, (cause, out)
+            assert s.status() == {k: ("error", message) for k in ALL_OK}, (cause, s.status())
+            assert web.requests == [], (cause, web.urls())
+            assert not s.session.exists(), cause
+            assert message in text, text
+            assert spent < 1.5, (cause, spent)
+
+
+# AC9, AC10 — with no session_path, a store that cannot be read does not make the state directory
+def test_sync_store_unreadable_no_state_dir():
+    with sync_env(rows=None) as s, env(XDG_STATE_HOME=str(s.dir / "xdg")):
+        out, _ = s.run(sync_web(), session=False)
+        assert out == {k: "error" for k in ALL_OK}, out
+        assert not (s.dir / "xdg").exists()
+
+
+# AC30 — the sync stores the items in this process through ingest(); no request goes to 127.0.0.1
+def test_sync_in_process():
+    from urllib.parse import urlsplit
+
+    from sources.client import ALLOWED_HOSTS
+
+    with sync_env() as s:
+        web = sync_web()
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        assert text == "", text
+        assert s.status() == {k: ("ok", None) for k in ALL_OK}, s.status()
+        for source, sids in expected_sids().items():
+            assert sids and s.sids(source) == sids, (source, s.sids(source), sids)
+        hosts = {urlsplit(u).hostname for u in web.urls()}
+        assert "127.0.0.1" not in hosts and "localhost" not in hosts and hosts <= ALLOWED_HOSTS, hosts
+        # The deferred Simple Syllabus docs are read after all sources, and stored through store_outline().
+        docs = [i for i, u in enumerate(web.urls()) if u.startswith(SS)]
+        assert docs == [len(web.urls()) - 2, len(web.urls()) - 1], web.urls()
+        expected = [{"Assignments": 20, "Final Exam": 50}]
+        assert s.weights("MATH 1B03")["schemes"] == expected, s.weights("MATH 1B03")
+        assert s.weights("MATH 1ZA3")["schemes"] == expected, s.weights("MATH 1ZA3")
+        # Avenue category marks and course info reach the courses table through ingest().
+        assert "category_marks" in s.weights("MATH 1ZA3") and "info" in s.weights("MATH 1ZA3")
+
+
+# AC31, AC58 (spec 0001 AC20) — one failed source does not stop the others
+def test_sync_one_source_fails():
+    sids = expected_sids()
+    cases = [
+        ("crowdmark", sync_web(**{CM_API + "/v2/student/courses": json_reply({"no data": []})}),
+         "unexpected KeyError"),
+        ("avenue", sync_web(**{CLL + "/d2l/le/manageCourses/api/mycourses":
+                               web_reply(500, ctype="application/json", body="{}")}),
+         f"500 from {CLL}/d2l/le/manageCourses/api/mycourses"),
+        ("childsmath", sync_web(**{f"{CHM}/{a}/student_admin.php": web_reply(404, ctype="text/html", body="no")
+                                   for a in ("1bStuff", "1zStuff")}),
+         "no childsmath course area could be read"),
+    ]
+    for failed, web, message in cases:
+        with sync_env() as s:
+            out, text = s.run(web)
+            assert out == {**ALL_OK, failed: "error"}, (failed, out)
+            assert s.status() == {**{k: ("ok", None) for k in ALL_OK}, failed: ("error", message)}, s.status()
+            assert f"{failed}: {message}" in text, text
+            assert s.sids(failed) == [], failed
+            for source in ALL_OK:
+                if source != failed:
+                    assert s.sids(source) == sids[source], (failed, source)
+
+
+# AC58 (spec 0001 AC21) — a `login needed` source is reported as `login needed`; Crowdmark gets no replay
+def test_sync_login_needed_reported():
+    with sync_env() as s:
+        web = sync_web(**{CM_API + "/v2/student/courses":
+                          web_reply(200, ctype="text/html", body="<html><body>Sign in</body></html>")})
+        out, text = s.run(web)
+        assert out == {**ALL_OK, "crowdmark": "login needed"}, out
+        assert s.status()["crowdmark"] == ("login needed", None), s.status()
+        assert s.sids("avenue") and s.sids("childsmath")
+        assert not any("microsoftonline" in u for u in web.urls()), web.urls()
+        assert f"crowdmark: login needed: {CM_API}/v2/student/courses" in text, text
+
+
+# AC33, AC58 (rejectReason) — ingest() refuses a body: a status-only `error` with "server rejected sync: <reason>"
+def test_sync_rejected_ingest():
+    courses = json.loads(json.dumps(CM_COURSES))
+    courses["data"][0]["attributes"]["name"] = 42  # a course that is not text: ingest() raises ValueError
+    with sync_env() as s:
+        with sqlite3.connect(s.db) as c:  # an item of an earlier sync stays, and is not flagged missing
+            c.execute("INSERT INTO items (course, source, source_id, title, kind) "
+                      "VALUES ('MATH 1ZA3', 'crowdmark', 'old', 'Old', 'other')")
+        out, text = s.run(sync_web(**{CM_API + "/v2/student/courses": json_reply(courses)}))
+        message = "server rejected sync: wrong type for course"
+        assert out == {**ALL_OK, "crowdmark": "error"}, out
+        assert s.status()["crowdmark"] == ("error", message), s.status()
+        assert s.sids("crowdmark") == ["old"], s.sids("crowdmark")
+        with sqlite3.connect(s.db) as c:
+            assert c.execute("SELECT missing FROM items WHERE source_id = 'old'").fetchone() == (0,)
+        assert f"crowdmark: {message}" in text, text
+        assert s.status()["avenue"] == ("ok", None) and s.status()["childsmath"] == ("ok", None)
+
+
+# AC25 in a sync — outline PDF and DOCX files go through pdf_text()/docx_text() and store_outline()
+def test_sync_outline_file_stored():
+    pdf = {"Title": "Course Outline", "TypeIdentifier": "File", "Url": "/content/enforced/333/outline.pdf"}
+    docx = {"Title": "Syllabus", "TypeIdentifier": "File", "Url": "/content/enforced/111/outline.docx"}
+    web = sync_web(**{
+        CLL + "/d2l/api/le/1.75/333/content/toc": json_reply(av_toc(pdf)),
+        CLL + pdf["Url"]: web_reply(200, ctype="application/octet-stream", body=tiny_pdf(OUTLINE_TEXT.splitlines())),
+        CLL + "/d2l/api/le/1.75/111/content/toc": json_reply(av_toc(docx)),
+        CLL + docx["Url"]: web_reply(200, ctype="application/octet-stream", body=tiny_docx()),
+        f"{CHM}/1zStuff/announce.php": html_page(["Announcements"]),  # no Simple Syllabus doc for MATH 1ZA3
+    })
+    with sync_env() as s:
+        out, text = s.run(web)
+        assert out == ALL_OK and text == "", (out, text)
+        expected = [{"Assignments": 20, "Midterm Test": 30, "Final Exam": 50}]
+        assert s.weights("PHYSICS 1C03")["schemes"] == expected, s.weights("PHYSICS 1C03")
+        assert s.weights("MATH 1ZA3")["schemes"] == expected, s.weights("MATH 1ZA3")
+    # An outline file with no categories costs only the outline, and the log has only the class name.
+    web = sync_web(**{
+        CLL + "/d2l/api/le/1.75/333/content/toc": json_reply(av_toc(pdf)),
+        CLL + pdf["Url"]: web_reply(200, ctype="application/pdf", body=tiny_pdf(["fake-no weights here"])),
+    })
+    with sync_env() as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, out
+        assert text == f"outline for {AV_C3}: ValueError", text
+        assert s.weights("PHYSICS 1C03")["schemes"] == [], s.weights("PHYSICS 1C03")
+
+
+def set_cookie_web():
+    """sync_web() where Avenue, Crowdmark, childsmath and Simple Syllabus each set a cookie."""
+    def with_cookie(reply, header):
+        return web_reply(reply.status, body=reply.body, ctype=dict(reply.headers)["Content-Type"], cookies=[header])
+
+    web = sync_web()
+    for url, header in [
+        (CLL + "/d2l/le/manageCourses/api/mycourses", "d2lSessionVal=fake-new-avenue; Path=/; Secure"),
+        (CM_API + "/v2/student/courses", "cm_session=fake-new-crowdmark; Path=/; Max-Age=3600"),
+        (f"{CHM}/1bStuff/student_admin.php", "PHPSESSID=fake-new-childsmath; Path=/"),
+        (f"{SS}/api2/doc-full-page-get?code=zz99abc", "ss_session=fake-new-syllabus; Path=/"),
+    ]:
+        web.routes[("GET", url)] = with_cookie(web.routes[("GET", url)], header)
+    return web
+
+
+# AC16, AC61 — with no session_path, the received cookies go to $XDG_STATE_HOME/mactrack/session.json
+def test_sync_saves_session_file():
+    with sync_env() as s, env(XDG_STATE_HOME=str(s.dir / "xdg")):
+        out, _ = s.run(set_cookie_web(), session=False)
+        assert out == ALL_OK, out
+        path = s.dir / "xdg" / "mactrack" / "session.json"
+        assert path.is_file() and not s.session.exists(), list(s.dir.rglob("*"))
+        assert mode_of(path) == 0o600 and mode_of(path.parent) == 0o700
+        records = json.loads(path.read_text())["cookies"]
+        got = {(r["host"], r["name"], r["value"], r["received"]) for r in records}
+        assert got == {("avenue.cllmcmaster.ca", "d2lSessionVal", "fake-new-avenue", NOW),
+                       ("app.crowdmark.com", "cm_session", "fake-new-crowdmark", NOW),
+                       ("www.childsmath.ca", "PHPSESSID", "fake-new-childsmath", NOW),
+                       ("mcmaster.simplesyllabusca.com", "ss_session", "fake-new-syllabus", NOW)}, got
+        expires = {r["name"]: r["expires"] for r in records}
+        assert expires["cm_session"] == NOW + 3600 and expires["d2lSessionVal"] is None, expires
+
+
+# AC17 in a sync — the newer of the browser cookie and the session.json cookie goes in the requests
+def test_sync_uses_newer_cookie():
+    from sources import store
+    from sources.session import Cookie
+
+    for browser_time, saved_time, winner in [(QB_UPDATED, QB_UPDATED + 100, "fake-saved"),
+                                             (QB_UPDATED + 200, QB_UPDATED + 100, "fake-avenue")]:
+        rows = [{**SYNC_ROWS[0], "updated": browser_time}, *SYNC_ROWS[1:]]
+        with sync_env(rows) as s:
+            store.write_session([Cookie("avenue.cllmcmaster.ca", "d2lSessionVal", "fake-saved", "/", True, None,
+                                        saved_time)], str(s.session), now=NOW)
+            web = sync_web()
+            out, _ = s.run(web)
+            assert out == ALL_OK, out
+            sent = {r.headers.get("Cookie") for r in web.requests if r.url.startswith(CLL)}
+            assert sent == {f"d2lSessionVal={winner}"}, (winner, sent)
+
+
+# AC20 — the browser cookie store is unchanged after a sync, also when the sync receives cookies
+def test_sync_store_unchanged():
+    import os as os_
+
+    with sync_env() as s:
+        before = (s.store.read_bytes(), os_.stat(s.store).st_mtime_ns, sorted(p.name for p in s.dir.iterdir()))
+        out, _ = s.run(set_cookie_web())
+        assert out == ALL_OK, out
+        assert s.session.exists()
+        after = (s.store.read_bytes(), os_.stat(s.store).st_mtime_ns,
+                 sorted(p.name for p in s.dir.iterdir() if p.name != "session.json"))
+        assert after == before, "the sync changed the browser cookie store"
+
+
+# AC12 (and risk R6) — no cookie value, Cookie header, SAMLResponse value or OAuth code in the log,
+# the standard output, the standard error or the status table
+def test_sync_no_secrets_logged():
+    import contextlib
+    import logging
+
+    rows = [{**r, "value": f"fake-sentinel-{i}"} for i, r in enumerate(SYNC_ROWS)]
+    saml = ('<html><body><form method="POST" action="https://avenue.mcmaster.ca/acs">'
+            '<input type="hidden" name="SAMLResponse" value="fake-sentinel-saml"></form></body></html>')
+    web = set_cookie_web()
+    web.routes.update({
+        ("GET", CM_API + "/v2/student/courses"): web_reply(200, ctype="text/html", body=saml),
+        ("GET", f"{CHM}/1bStuff/student_admin.php"):
+            web_reply(302, location=f"{CHM}/1bStuff/oauth.php?code=fake-sentinel-code&state=fake-sentinel-state"),
+        ("GET", f"{CHM}/1bStuff/oauth.php?code=fake-sentinel-code&state=fake-sentinel-state"):
+            web_reply(500, ctype="text/html", body="fake-sentinel-body"),
+        ("GET", CLL + "/d2l/api/le/1.75/111/content/toc"):
+            web_reply(500, ctype="application/json", body='{"Cookie": "fake-sentinel-json"}'),
+    })
+    logger = logging.getLogger("mactrack")
+    level = logger.level
+    logger.setLevel(logging.DEBUG)
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    try:
+        with sync_env(rows) as s, contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            out, text = s.run(web)
+            table = json.dumps(s.status())
+    finally:
+        logger.setLevel(level)
+    assert out == {**ALL_OK, "crowdmark": "login needed"}, out
+    for name, t in [("log", text), ("stdout", out_buf.getvalue()), ("stderr", err_buf.getvalue()), ("status", table)]:
+        assert "fake-" not in t and "sentinel" not in t, (name, t)
+        assert "Cookie" not in t and "SAMLResponse" not in t and "code=" not in t and "?" not in t, (name, t)
+    assert text, "the sync logged nothing for the failed requests"
+
+
+# AC13 — a failed request to a URL with a query string: no query string in the status table or the log
+def test_sync_error_url_no_query():
+    url = CM_API + "/v2/student/assignments?filter[course]=c1"
+    with sync_env() as s:
+        out, text = s.run(sync_web(**{url: web_reply(500, ctype="application/json", body="{}")}))
+        message = f"500 from {CM_API}/v2/student/assignments"
+        assert out == {**ALL_OK, "crowdmark": "error"}, out
+        assert s.status()["crowdmark"] == ("error", message), s.status()
+        assert f"crowdmark: {message}" in text and "?" not in text and "filter" not in text, text
+
 
 
 if __name__ == "__main__":
