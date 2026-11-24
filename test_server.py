@@ -5305,6 +5305,298 @@ def test_sync_no_quiet_hours():
         assert got == first, (at, got[0], got[1])
 
 
+class replace_attr:
+    """Replace obj.name with value while the block runs, and put the old value back at the end."""
+
+    def __init__(self, obj, name, value):
+        self.obj, self.name, self.value = obj, name, value
+
+    def __enter__(self):
+        self.real = getattr(self.obj, self.name)
+        setattr(self.obj, self.name, self.value)
+        return self.real
+
+    def __exit__(self, *exc):
+        setattr(self.obj, self.name, self.real)
+
+
+def cli(argv, db, sync=None):
+    """Call server.main(argv, db=db) in this process. sync, if given, replaces server.run_sync.
+    Give (exit status, standard output)."""
+    import contextlib
+
+    import server
+
+    out = io.StringIO()
+    with contextlib.ExitStack() as stack:
+        if sync is not None:
+            stack.enter_context(replace_attr(server, "run_sync", sync))
+        stack.enter_context(contextlib.redirect_stdout(out))
+        code = server.main(argv, db=db)
+    return code, out.getvalue()
+
+
+def fake_sync(statuses, calls=None):
+    """A replacement for server.run_sync that records its db argument and gives statuses."""
+    def run(db, *a, **kw):
+        if calls is not None:
+            calls.append(db)
+        return dict(statuses)
+    return run
+
+
+def real_sync(store, web, session=None):
+    """A replacement for server.run_sync that runs the real sync with this store and FakeWeb."""
+    import server
+    from sources.session import QutebrowserSource
+
+    real = server.run_sync
+
+    def run(db, *a, **kw):
+        return real(db, QutebrowserSource(str(store)), session_path=session and str(session), transport=web, now=NOW)
+    return run
+
+
+def no_sync(*a, **kw):
+    raise AssertionError("a sync started")
+
+
+def lines(text):
+    return text.splitlines()
+
+
+def held_lock(state_home):
+    """Make the state directory below state_home, and take the lock on its sync.lock. Give the descriptor."""
+    import server
+
+    state = Path(state_home) / "mactrack"
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd = server.take_lock(str(state / "sync.lock"))
+    assert fd is not None
+    return fd
+
+
+def cli_copy():
+    """The directory and environment of a Running copy (server.py, sources/, absent store, temporary
+    state directory) that is not started."""
+    r = Running()
+    return r.dir, r.env
+
+
+ALL_OK_LINES = ["avenue: ok", "crowdmark: ok", "childsmath: ok"]
+ALL_ERROR_LINES = ["avenue: error", "crowdmark: error", "childsmath: error"]
+
+
+# AC54 lock part — the lock refuses a second holder, also in the same process; the default is sync.lock in the state directory
+def test_lock_exclusive():
+    import server
+
+    d = Path(tempfile.mkdtemp())
+    try:
+        path = str(d / "sync.lock")
+        first = server.take_lock(path)
+        assert first is not None
+        assert server.take_lock(path) is None, "a second attempt in the same process got the lock"
+        server.release_lock(first)
+        again = server.take_lock(path)
+        assert again is not None, "the lock was not free after release_lock()"
+        server.release_lock(again)
+        with env(XDG_STATE_HOME=str(d / "state")):
+            fd = server.take_lock()
+            try:
+                assert fd is not None
+                assert (d / "state" / "mactrack" / "sync.lock").is_file()
+                assert mode_of(d / "state" / "mactrack") == 0o700
+                assert server.take_lock(str(d / "state" / "mactrack" / "sync.lock")) is None
+            finally:
+                server.release_lock(fd)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# AC62 — a process that holds the lock gets SIGKILL; the operating system releases the lock, and the next attempt succeeds
+def test_lock_released_on_kill():
+    import signal
+
+    import server
+
+    d = Path(tempfile.mkdtemp())
+    path = str(d / "sync.lock")
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time, server\n"
+                               "print(server.take_lock(sys.argv[1]) is not None, flush=True)\n"
+                               "time.sleep(60)\n", path],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "True", child.stderr.read()
+        assert server.take_lock(path) is None, "the lock of the child process did not refuse this process"
+        child.send_signal(signal.SIGKILL)
+        assert child.wait(5) == -signal.SIGKILL
+        fd = server.take_lock(path)
+        assert fd is not None, "the lock was not free after the holder got SIGKILL"
+        server.release_lock(fd)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(5)
+        child.stdout.close()
+        child.stderr.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# AC50 — --sync syncs into the given database, and makes no server and no listening socket
+def test_cli_sync_no_server():
+    import socket
+
+    import server
+
+    def no_server(*a, **kw):
+        raise AssertionError("make_server() was called")
+
+    def no_socket(*a, **kw):
+        raise AssertionError("a socket was bound or listens")
+
+    d = Path(tempfile.mkdtemp())
+    try:
+        db, calls = d / "tracker.db", []
+        with replace_attr(server, "make_server", no_server), replace_attr(socket.socket, "listen", no_socket), \
+                replace_attr(socket.socket, "bind", no_socket):
+            code, out = cli(["--sync"], db, fake_sync(ALL_OK, calls))
+        assert code == 0 and lines(out) == ALL_OK_LINES, (code, out)
+        assert calls == [db], calls
+        with sqlite3.connect(db) as c:  # the schema is there for the sync
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"items", "status", "courses"} <= tables, tables
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# AC52 — exit status 0 only when every source is `ok`; one other status gives 1
+def test_cli_exit_status():
+    d = Path(tempfile.mkdtemp())
+    try:
+        db = d / "tracker.db"
+        assert cli(["--sync"], db, fake_sync(ALL_OK))[0] == 0
+        for source in ALL_OK:
+            for status in ("login needed", "error"):
+                code, out = cli(["--sync"], db, fake_sync({**ALL_OK, source: status}))
+                assert code == 1, (source, status, code)
+                assert f"{source}: {status}" in lines(out), (source, status, out)
+        code, out = cli(["--sync"], db, fake_sync({"avenue": "ok", "crowdmark": "ok"}))  # a source with no status
+        assert code == 1 and lines(out)[2] == "childsmath: error", (code, out)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# AC51 — a real sync (FakeWeb, with SSO replays) prints one line for each source, and no cookie value or query string
+def test_cli_output():
+    web = replay_web()
+    with sync_env(REPLAY_ROWS) as s, capture_log() as log:
+        code, out = cli(["--sync"], s.db, real_sync(s.store, web, s.session))
+        assert code == 0 and lines(out) == ALL_OK_LINES, (code, out)
+        assert any("?" in u for u in web.urls()), "the sync made no request with a query string"
+        assert s.status() == {k: ("ok", None) for k in ALL_OK}, s.status()
+        assert_no_secret(out, log.text())
+        # A sync with an error: only the status goes to the output, not the message.
+        code, out = cli(["--sync"], s.db, real_sync(s.store, sync_web(**{MYCOURSES: web_reply(500)}), s.session))
+        assert code == 1 and lines(out) == ["avenue: error", "crowdmark: ok", "childsmath: ok"], (code, out)
+        message = s.status()["avenue"][1]
+        assert message and message not in out, (message, out)
+        assert_no_secret(out)
+
+
+# AC50, AC52 — `server.py --sync` in a copy, with an absent store: three `error` lines, exit 1, the process ends
+def test_cli_sync_offline():
+    d, env_ = cli_copy()
+    try:
+        p = subprocess.run([sys.executable, "server.py", "--sync"], cwd=d, env=env_, capture_output=True, text=True,
+                           timeout=30)
+        assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+        assert lines(p.stdout) == ALL_ERROR_LINES, p.stdout
+        # The log goes to standard error, with the cause of the error.
+        assert "ERROR mactrack:" in p.stderr and "browser cookie store" in p.stderr, p.stderr
+        assert (Path(env_["XDG_STATE_HOME"]) / "mactrack" / "sync.lock").is_file()
+        with sqlite3.connect(d / "tracker.db") as c:
+            got = {r[0]: r[1] for r in c.execute("SELECT source, status FROM status")}
+        assert got == {k: "error" for k in ALL_OK}, got
+        assert not (d / "token.txt").exists(), "--sync made a token: make_server() ran"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# AC54 CLI part — with the lock held, --sync does not sync, prints `sync already running` and exits 1
+def test_cli_sync_already_running():
+    import server
+
+    d = Path(tempfile.mkdtemp())
+    try:
+        with env(XDG_STATE_HOME=str(d / "state")):
+            fd = held_lock(d / "state")
+            try:
+                code, out = cli(["--sync"], d / "tracker.db", no_sync)
+            finally:
+                server.release_lock(fd)
+            assert (code, out) == (1, "sync already running\n"), (code, out)
+            assert not (d / "tracker.db").exists(), "the refused sync opened the database"
+            assert cli(["--sync"], d / "tracker.db", fake_sync(ALL_OK))[0] == 0  # after the release, a sync starts
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # Another process: this test holds the lock on sync.lock in the state directory of a copy.
+    d, env_ = cli_copy()
+    try:
+        fd = held_lock(env_["XDG_STATE_HOME"])
+        try:
+            p = subprocess.run([sys.executable, "server.py", "--sync"], cwd=d, env=env_, capture_output=True,
+                               text=True, timeout=30)
+        finally:
+            server.release_lock(fd)
+        assert (p.returncode, p.stdout) == (1, "sync already running\n"), (p.returncode, p.stdout, p.stderr)
+        assert not (d / "tracker.db").exists(), "the refused sync opened the database"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def repo_files(name):
+    """The files with this name in the repository or below it (.git is not examined)."""
+    found = []
+    for top, dirs, files in os.walk(ROOT):
+        dirs[:] = [x for x in dirs if x != ".git"]
+        found += [Path(top) / f for f in files if f == name]
+    return found
+
+
+def git_status():
+    return subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, capture_output=True,
+                          text=True, check=True).stdout
+
+
+# AC19 — --sync with the repository as working directory writes sync.lock and session.json only in the state directory
+def test_cli_sync_writes_no_repo_file():
+    before = git_status()
+    assert not repo_files("session.json") and not repo_files("sync.lock")
+    d, cwd = Path(tempfile.mkdtemp()), os.getcwd()
+    try:
+        with env(XDG_STATE_HOME=str(d / "state")), capture_log() as log:
+            os.chdir(ROOT)
+            try:
+                code, out = cli(["--sync"], d / "tracker.db")  # the real run_sync, with the absent store
+                assert (code, lines(out)) == (1, ALL_ERROR_LINES), (code, out)
+                # A sync that receives cookies, with the default session.json path.
+                with sync_env(REPLAY_ROWS) as s:
+                    code, out = cli(["--sync"], d / "tracker.db", real_sync(s.store, replay_web()))
+                assert (code, lines(out)) == (0, ALL_OK_LINES), (code, out)
+            finally:
+                os.chdir(cwd)
+        assert_no_secret(log.text())
+        state = d / "state" / "mactrack"
+        assert (state / "sync.lock").is_file() and (state / "session.json").is_file(), sorted(state.iterdir())
+        assert not repo_files("session.json") and not repo_files("sync.lock")
+        assert git_status() == before, (before, git_status())
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

@@ -1,13 +1,17 @@
 """MACTrack local server. Run: .venv/bin/python server.py"""
+import argparse
+import fcntl
 import hmac
 import io
 import json
+import logging
 import math
 import os
 import re
 import secrets
 import socketserver
 import sqlite3
+import sys
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -19,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 import pypdf
 
 import sources.session
+import sources.store
 import sources.sync
 
 HERE = Path(__file__).resolve().parent
@@ -552,6 +557,29 @@ def run_sync(db, cookies=None, session_path=None, transport=None, now=None):
     )
 
 
+def take_lock(path=None):
+    """Take the sync lock on sync.lock (spec MCT-001 AC54). Give the file descriptor that holds the
+    lock, or None when another holder has it. path None gives sync.lock in the state directory.
+
+    Each call opens a new file descriptor, so two calls in one process also exclude each other. The
+    lock is fcntl.flock, so the operating system releases it when the process exits (AC62)."""
+    fd = os.open(path or sources.store.lock_path(), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def release_lock(fd):
+    """Release the sync lock that take_lock() gave."""
+    os.close(fd)
+
+
 def ensure_token(path):
     """Write a random token unless the file holds one already; return the token."""
     try:
@@ -719,15 +747,51 @@ class Server(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
 
 
-def make_server(addr=ADDR, db=HERE / "tracker.db", token=HERE / "token.txt", frontend=FRONTEND):
-    """Create the schema and token, return an unstarted server. Tests pass port 0 and temp paths."""
+def create_schema(db):
     c = sqlite3.connect(db)
     c.executescript(SCHEMA)
     c.close()
+
+
+def make_server(addr=ADDR, db=HERE / "tracker.db", token=HERE / "token.txt", frontend=FRONTEND):
+    """Create the schema and token, return an unstarted server. Tests pass port 0 and temp paths."""
+    create_schema(db)
     srv = Server(addr, Handler)
     srv.db, srv.token, srv.frontend = str(db), ensure_token(token), frontend
     return srv
 
 
+def sync_once(db):
+    """Do one sync into db with no server (spec MCT-001 AC50). Print one `<source>: <status>` line for
+    each source (AC51), and give 0 only when all sources are `ok`, else 1 (AC52). When another sync
+    holds the lock, do not sync: print `sync already running` and give 1 (AC54)."""
+    fd = take_lock()
+    if fd is None:
+        print("sync already running")
+        return 1
+    try:
+        create_schema(db)
+        statuses = run_sync(db)
+    finally:
+        release_lock(fd)
+    # Only the source name and its status go to the output: no message, URL or cookie value (AC51).
+    for source in sources.sync.SOURCES:
+        print(f"{source}: {statuses.get(source, 'error')}")
+    return 0 if all(statuses.get(s) == "ok" for s in sources.sync.SOURCES) else 1
+
+
+def main(argv=None, db=HERE / "tracker.db"):
+    """Run the server, or with --sync do one sync and give the exit status. Tests give a temporary db."""
+    p = argparse.ArgumentParser(prog="server.py", description="MACTrack local server.")
+    p.add_argument("--sync", action="store_true", help="sync every source once, then exit (no server)")
+    args = p.parse_args(argv)
+    if args.sync:
+        return sync_once(db)
+    make_server(db=db, frontend=os.environ.get("MACTRACK_FRONTEND", FRONTEND)).serve_forever()
+    return 0
+
+
 if __name__ == "__main__":
-    make_server(frontend=os.environ.get("MACTRACK_FRONTEND", FRONTEND)).serve_forever()
+    # The backend log is the "mactrack" logger, to standard error (plan MCT-001, ambiguity 4).
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    sys.exit(main())
