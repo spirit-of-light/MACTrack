@@ -3945,6 +3945,394 @@ def test_sources_no_mylab():
         assert "mylab" not in text and "pearson" not in text, f.name
 
 
+# ---- Spec MCT-001 Step 7: the Avenue fetcher, outlines and Simple Syllabus -------------------------
+# All replies come from FakeWeb. No test sends a request to a site (AC60). The fetcher catches the
+# errors of the outline, so each test also examines the log: a FakeWeb error there is a test failure.
+
+AV_API = CLL + "/d2l/api/le/1.45"
+SS = "https://mcmaster.simplesyllabusca.com"
+AV_C1, AV_C3 = "MATH_1ZA3_x_2269", "PHYSICS_1C03_x_2269"
+AV_COURSES = {"Courses": [{"OrgUnitId": 111, "Code": AV_C1, "IsActive": True},
+                          {"OrgUnitId": 222, "Code": "OLD_1A03_x_2249", "IsActive": False},
+                          {"OrgUnitId": 333, "Code": AV_C3, "IsActive": True}]}
+AV_QUIZ_NEXT = "/d2l/api/le/1.45/111/quizzes/?bookmark=fake-b2"  # a relative Next with a query string
+AV_TOC_NO_OUTLINE = {"Modules": [{"Title": "Week 1", "Modules": [], "Topics": [
+    {"Title": "Lecture 1", "TypeIdentifier": "File", "Url": "/content/enforced/111/lecture1.pdf"}]}]}
+
+
+def av_toc(*topics):
+    """A content TOC whose outline topics are in a module in a module, after a lecture topic."""
+    return {"Modules": [{"Title": "Week 1", "Topics": AV_TOC_NO_OUTLINE["Modules"][0]["Topics"],
+                         "Modules": [{"Title": "Course Info", "Topics": list(topics), "Modules": []}]}]}
+
+
+def avenue_web(**replace):
+    """The Avenue answers of AV_COURSES; replace maps a path below https://avenue.cllmcmaster.ca to another reply."""
+    c1 = json.loads(json.dumps(PY_AVENUE))
+    routes = {
+        "/d2l/le/manageCourses/api/mycourses": json_reply(AV_COURSES),
+        "/d2l/api/le/1.45/111/dropbox/folders/": json_reply(c1["folders"]),
+        **{f"/d2l/api/le/1.45/111/dropbox/folders/{k}/submissions/": json_reply(v) for k, v in c1["subs"].items()},
+        "/d2l/api/le/1.45/111/quizzes/": json_reply({"Objects": c1["quizzes"][:2], "Next": AV_QUIZ_NEXT}),
+        AV_QUIZ_NEXT: json_reply({"Objects": c1["quizzes"][2:], "Next": None}),
+        "/d2l/api/le/1.45/111/grades/": json_reply(c1["grades"]),
+        "/d2l/api/le/1.45/111/grades/values/myGradeValues/": json_reply(c1["values"]),
+        "/d2l/api/le/1.75/111/content/toc": json_reply(AV_TOC_NO_OUTLINE),
+        "/d2l/api/le/1.45/333/dropbox/folders/": json_reply([]),
+        "/d2l/api/le/1.45/333/quizzes/": json_reply({"Objects": [], "Next": None}),
+        "/d2l/api/le/1.45/333/grades/": json_reply(PY_AVENUE_TEXT_GRADES["grades"]),
+        "/d2l/api/le/1.45/333/grades/values/myGradeValues/": json_reply(PY_AVENUE_TEXT_GRADES["values"]),
+        "/d2l/api/le/1.75/333/content/toc": json_reply({"Modules": []}),
+    }
+    routes.update(replace)
+    return FakeWeb({("GET", CLL + k): v for k, v in routes.items()})
+
+
+class av_calls:
+    """The outline callbacks of the Avenue fetcher; each call goes to self.files or self.categories."""
+
+    def __init__(self, fail=None):
+        self.files, self.categories, self.fail = [], [], fail
+
+    def outline_file(self, course, data, ctype):
+        self.files.append((course, data, ctype))
+        if self.fail:
+            raise self.fail
+
+    def store_categories(self, course, categories):
+        self.categories.append((course, categories))
+
+
+def av_fetch(web, calls=None):
+    """Run the Avenue fetcher with an Avenue cookie, and give (result, callbacks, log text)."""
+    from sources import avenue
+    from sources.client import Client
+
+    calls = calls or av_calls()
+    client = Client([site_cookie("avenue.cllmcmaster.ca", "d2lSessionVal", "fake-avenue")], transport=web)
+    with capture_log() as log:
+        out = avenue.fetch(client, calls.outline_file, calls.store_categories)
+    text = log.text()
+    assert "FakeWeb" not in text and "AssertionError" not in text, text
+    assert "?" not in text and "fake-" not in text, text  # AC12, AC13: no query string and no secret
+    return out, calls, text
+
+
+def av_expected(code, data):
+    from sources import parse
+
+    r = parse.avenue_items(json.loads(json.dumps({**data, "code": code})))
+    return ([{**i, "course": code} for i in r["items"]],
+            [{"course": code}] + [{**m, "course": code} for m in r["category_marks"]],
+            [{"course": code}] + [{**i, "course": code} for i in r["course_info"]])
+
+
+def av_items():
+    """The items of avenue_web() with no change."""
+    return av_expected(AV_C1, PY_AVENUE)[0] + av_expected(AV_C3, PY_AVENUE_TEXT_GRADES)[0]
+
+
+# AC24 — the Avenue fetcher: inactive course skipped, Next page followed, items, category_marks and course_info
+def test_fetch_avenue():
+    web = avenue_web()
+    out, calls, text = av_fetch(web)
+    assert text == "", text
+    api1, api3 = AV_API + "/111", AV_API + "/333"
+    assert web.urls() == [
+        CLL + "/d2l/le/manageCourses/api/mycourses",
+        api1 + "/dropbox/folders/", *(f"{api1}/dropbox/folders/{k}/submissions/" for k in (11, 12, 13)),
+        api1 + "/quizzes/", CLL + AV_QUIZ_NEXT, api1 + "/grades/", api1 + "/grades/values/myGradeValues/",
+        CLL + "/d2l/api/le/1.75/111/content/toc",
+        api3 + "/dropbox/folders/", api3 + "/quizzes/", api3 + "/grades/", api3 + "/grades/values/myGradeValues/",
+        CLL + "/d2l/api/le/1.75/333/content/toc",
+    ], web.urls()  # spec 0001 AC53: the inactive course 222 is not read
+    assert {r.method for r in web.requests} == {"GET"}
+    assert all(r.headers.get("Cookie") == "d2lSessionVal=fake-avenue" for r in web.requests)
+    i1, m1, n1 = av_expected(AV_C1, PY_AVENUE)
+    i3, m3, n3 = av_expected(AV_C3, {**PY_AVENUE_TEXT_GRADES, "folders": [], "quizzes": []})
+    assert out == {"items": i1 + i3, "category_marks": m1 + m3, "course_info": n1 + n3,
+                   "syllabus_docs": [], "syllabus_login": False}, out
+    by = py_by_sid(out["items"])
+    assert by["quiz:504"]["course"] == AV_C1 and by["quiz:504"]["title"] == "Quiz 4", by["quiz:504"]  # from the Next page
+    assert by["grade:705"] == {"source_id": "grade:705", "title": "Lab 1", "mark": None, "out_of": 10,
+                               "done": False, "course": AV_C3}, by["grade:705"]
+    assert out["category_marks"] == [{"course": AV_C1}, {"name": "Online Homework", "value": 90, "course": AV_C1},
+                                     {"course": AV_C3}], out["category_marks"]
+    assert out["course_info"][:2] == [{"course": AV_C1}, {"course": AV_C3}], out["course_info"]
+    assert {"name": "Lab Room", "value": "ABB 102", "course": AV_C3} in out["course_info"], out["course_info"]
+    assert all("weight" not in i for i in out["items"])  # spec 0001 AC52
+    assert calls.files == [] and calls.categories == []  # no outline topic
+
+
+# A tool that answers with an error gives the empty value; a login page fails the source
+def test_fetch_avenue_optional():
+    from sources import avenue
+    from sources.client import Client, LoginNeeded
+
+    web = avenue_web(**{"/d2l/api/le/1.45/111/dropbox/folders/": web_reply(404, ctype="text/html", body="no"),
+                        AV_QUIZ_NEXT: web_reply(403, ctype="application/json", body="{}"),
+                        "/d2l/api/le/1.45/333/grades/": web_reply(500, ctype="application/json", body="{}")})
+    out, _, text = av_fetch(web)
+    assert not any("/submissions/" in u for u in web.urls()), web.urls()  # no folders, so no submissions
+    c1 = json.loads(json.dumps(PY_AVENUE))
+    i1, m1, n1 = av_expected(AV_C1, {**c1, "folders": [], "subs": {}, "quizzes": c1["quizzes"][:2]})
+    i3, m3, _ = av_expected(AV_C3, {"values": PY_AVENUE_TEXT_GRADES["values"]})
+    assert out["items"] == i1 + i3 and out["category_marks"] == m1 + m3, out
+    assert out["course_info"] == n1 + [{"course": AV_C3}], out["course_info"]  # no grades: no Text items
+    for url, status in ((AV_API + "/111/dropbox/folders/", 404), (AV_API + "/111/quizzes/", 403),
+                        (AV_API + "/333/grades/", 500)):
+        assert f"skipped {url}: {status} from {url}" in text, text
+    # A login page fails the source: a redirect to the Avenue login, an HTML answer, and a 401.
+    login = CLL + "/d2l/login?sessionExpired=1&target=fake-target"
+    for path, reply in (("/d2l/api/le/1.45/111/grades/values/myGradeValues/", web_reply(302, location=login)),
+                        ("/d2l/api/le/1.45/333/quizzes/", web_reply(200, ctype="text/html", body="<p>Log in</p>")),
+                        ("/d2l/le/manageCourses/api/mycourses", web_reply(401, ctype="application/json", body="{}"))):
+        web = avenue_web(**{path: reply})
+        web.routes[("GET", login)] = web_reply(200, ctype="text/html", body="<form>")
+        calls = av_calls()
+        e = client_error(lambda: avenue.fetch(Client(transport=web), calls.outline_file, calls.store_categories),
+                         LoginNeeded)
+        assert e.url == CLL + path and "fake-" not in str(e), (e.url, path)
+
+
+# AC25 — an outline file goes to outline_file(): PDF and DOCX by the file extension or by the Content-Type
+def test_fetch_avenue_outline_file():
+    cases = [  # (topic Url, Content-Type of the answer, the ctype of the callback or None)
+        ("/content/enforced/111/MATH1ZA3_Outline.pdf", "application/octet-stream", "application/pdf"),
+        ("/content/enforced/111/Outline.DOCX?ou=111", "text/html", DOCX),
+        ("/d2l/le/content/111/topics/files/download/9/DirectFileTopicDownload", "application/pdf", "application/pdf"),
+        ("/d2l/le/content/111/topics/files/download/9/DirectFileTopicDownload",
+         "application/vnd.openxmlformats-officedocument.wordprocessingml.document", DOCX),
+        ("/d2l/le/content/111/topics/files/download/9/DirectFileTopicDownload", "image/png", None),
+        ("/content/enforced/111/outline.txt", "text/plain", None),
+    ]
+    for url, ctype, expected in cases:
+        topic = {"Title": "Course Outline", "TypeIdentifier": "File", "Url": url}
+        later = {"Title": "Outline (old)", "TypeIdentifier": "File", "Url": "/content/enforced/111/old.pdf"}
+        web = avenue_web(**{"/d2l/api/le/1.75/111/content/toc": json_reply(av_toc(topic, later)),
+                            url: web_reply(200, ctype=ctype, body=b"%PDF-fake outline bytes")})
+        out, calls, text = av_fetch(web)
+        assert CLL + url in web.urls() and CLL + later["Url"] not in web.urls(), web.urls()  # the first hit wins
+        assert CLL + "/content/enforced/111/lecture1.pdf" not in web.urls()  # only the outline topic is read
+        if expected:
+            assert calls.files == [(AV_C1, b"%PDF-fake outline bytes", expected)], (url, ctype, calls.files)
+            assert text == "", text
+        else:
+            assert calls.files == [], (url, ctype, calls.files)
+            assert text == f"outline is not a PDF or DOCX for {AV_C1}, skipped", text
+        assert calls.categories == [] and out["syllabus_docs"] == []
+        assert out["items"] == av_items()
+    # A title match is case-insensitive ("SYLLABUS"); a topic with no Url, or of another type, is skipped.
+    for topic, log_text in (({"Title": "SYLLABUS", "TypeIdentifier": "Link", "Url": "https://example.com/syllabus"},
+                             f"outline topic for {AV_C1} is an unsupported Link, skipped"),
+                            ({"Title": "Course Outline", "TypeIdentifier": "File", "Url": None}, "")):
+        web = avenue_web(**{"/d2l/api/le/1.75/111/content/toc": json_reply(av_toc(topic))})
+        out, calls, text = av_fetch(web)
+        assert text == log_text and calls.files == [] and calls.categories == [], (text, calls.files)
+        assert not any("example.com" in u for u in web.urls()), web.urls()
+
+
+AV_QUICKLINK = "/d2l/common/dialogs/quickLink/quickLink.d2l?ou=111&type=lti&rcode=fake-rcode"
+AV_COMPONENT = CLL + "/d2l/le/lti/111/componentLaunch/5?ou=111"
+AV_TOOL = CLL + "/d2l/le/lti/111/toolLaunch/45/678?resourceCode=MCM-SS-1&ou=111"
+SS_DOC_JSON = {"items": [{"doc_data": {"components": [
+    {"html": "<table><tr><th>Component</th><th>Weight</th></tr>"
+             "<tr><td>Assignments</td><td>20%</td></tr><tr><td>Final Exam</td><td>50%</td></tr></table>"},
+    {"html": None}, {"html": "<p>No table here, 10%</p>"}]}}]}
+SS_DOC_CATEGORIES = [{"name": "Assignments", "weights": ["20%"]}, {"name": "Final Exam", "weights": ["50%"]}]
+
+
+def lti_form(action, *fields, method="post"):
+    import html as htmllib
+
+    inputs = "".join(f'<input type="hidden" name="{n}" value="{htmllib.escape(v)}">' for n, v in fields)
+    return web_reply(200, ctype="text/html; charset=utf-8",
+                     body=f'<html><body><form method="{method}" action="{htmllib.escape(action)}">{inputs}'
+                          f'<input type="submit"></form><script>document.forms[0].submit()</script></body></html>')
+
+
+def lti_web(tool_page=None, ss=None):
+    """The Avenue answers with a Simple Syllabus LTI outline topic for course 111, and the LTI chain of
+    the probe: quickLink -> componentLaunch -> toolLaunch -> 2 form hops -> sso-redirect -> api2.
+    ss maps a Simple Syllabus path, or a (method, path) pair, to another reply."""
+    topic = {"Title": "Course Syllabus", "TypeIdentifier": "Link", "Url": AV_QUICKLINK}
+    web = avenue_web(**{"/d2l/api/le/1.75/111/content/toc": json_reply(av_toc(topic))})
+    page = "<html><script>launch('/d2l/le/lti/111/toolLaunch/45/678?resourceCode=MCM-SS-1&amp;ou=111');</script></html>"
+    web.routes.update({
+        ("GET", CLL + AV_QUICKLINK): web_reply(302, location=AV_COMPONENT),
+        ("GET", AV_COMPONENT): web_reply(200, ctype="text/html", body=page),
+        ("GET", AV_TOOL): tool_page or lti_form(SS + "/ui/lti-login", ("iss", CLL), ("login_hint", "fake-hint"),
+                                                method="get"),
+        ("GET", CLL + "/d2l/lti/authenticate?state=fake-state"): lti_form(
+            SS + "/ui/lti-launch", ("id_token", "fake-id-token"), ("state", "fake-state")),
+    })
+    routes = {
+        ("POST", "/ui/lti-login"): web_reply(302, location=CLL + "/d2l/lti/authenticate?state=fake-state"),
+        ("POST", "/ui/lti-launch"): web_reply(302, location="/en-US/sso-redirect?doc_url=%2Fdoc%2Fab12cd"),
+        ("GET", "/en-US/sso-redirect?doc_url=%2Fdoc%2Fab12cd"): web_reply(200, ctype="text/html", body="<p>doc</p>"),
+        ("GET", "/api2/doc-full-page-get?code=ab12cd"): json_reply(SS_DOC_JSON),
+    }
+    routes.update({(("GET", k) if isinstance(k, str) else k): v for k, v in (ss or {}).items()})
+    web.routes.update({(m, SS + p): v for (m, p), v in routes.items()})
+    return web
+
+
+# AC26 — the LTI outline: quickLink, componentLaunch, toolLaunch, each form sent with POST, then api2
+def test_fetch_avenue_outline_lti():
+    from urllib.parse import parse_qsl
+
+    web = lti_web()
+    out, calls, text = av_fetch(web)
+    assert text == "", text
+    assert calls.categories == [(AV_C1, SS_DOC_CATEGORIES)], calls.categories
+    assert calls.files == [] and out["syllabus_docs"] == [] and out["syllabus_login"] is False, out
+    chain = [(r.method, r.url) for r in web.requests if "lti" in r.url or SS in r.url or "quickLink" in r.url]
+    assert chain == [
+        ("GET", CLL + AV_QUICKLINK), ("GET", AV_COMPONENT), ("GET", AV_TOOL),
+        ("POST", SS + "/ui/lti-login"),  # the form has method="get", but an LTI form is always sent with POST
+        ("GET", CLL + "/d2l/lti/authenticate?state=fake-state"),
+        ("POST", SS + "/ui/lti-launch"), ("GET", SS + "/en-US/sso-redirect?doc_url=%2Fdoc%2Fab12cd"),
+        ("GET", SS + "/api2/doc-full-page-get?code=ab12cd"),
+    ], chain
+    posts = [r for r in web.requests if r.method == "POST"]
+    assert [parse_qsl(r.body.decode()) for r in posts] == [
+        [("iss", CLL), ("login_hint", "fake-hint")], [("id_token", "fake-id-token"), ("state", "fake-state")]]
+    assert all(r.headers["Content-Type"] == "application/x-www-form-urlencoded" for r in posts)
+    assert out["items"] == av_items()
+    # At most 6 form hops: a doc after the sixth POST is read; a form after it is not sent.
+    for doc_at, expected in ((6, [(AV_C1, SS_DOC_CATEGORIES)]), (7, [])):
+        n = {"posts": 0}
+
+        def loop(req, doc_at=doc_at):
+            n["posts"] += 1
+            if n["posts"] == doc_at:
+                return web_reply(303, location=SS + "/en-US/sso-redirect?doc_url=%2Fdoc%2Fab12cd")
+            return lti_form(SS + "/ui/loop", ("hop", str(n["posts"])))
+
+        web = lti_web(tool_page=lti_form(SS + "/ui/loop", ("hop", "0")), ss={("POST", "/ui/loop"): loop})
+        out, calls, text = av_fetch(web)
+        assert n["posts"] == 6, (doc_at, n)
+        assert calls.categories == expected, (doc_at, calls.categories)
+        if not expected:
+            assert text == f"outline for {AV_C1}: Simple Syllabus launch did not reach a doc", text
+            assert SS + "/api2/doc-full-page-get?code=ab12cd" not in web.urls()
+    # A toolLaunch page with no form, and a componentLaunch page with no toolLaunch path, store no outline.
+    web = lti_web(tool_page=web_reply(200, ctype="text/html", body="<p>no form</p>"))
+    out, calls, text = av_fetch(web)
+    assert calls.categories == [] and text == f"outline for {AV_C1}: Simple Syllabus launch did not reach a doc", text
+    web = lti_web()
+    web.routes[("GET", AV_COMPONENT)] = web_reply(200, ctype="text/html", body="<p>no launch</p>")
+    out, calls, text = av_fetch(web)
+    assert calls.categories == [], calls.categories
+    assert text == (f"outline for {AV_C1}: no toolLaunch path behind "
+                    f"{CLL}/d2l/common/dialogs/quickLink/quickLink.d2l"), text
+
+
+# AC27 — an LTI form whose action origin is not Avenue or Simple Syllabus is not sent; no outline is stored
+def test_fetch_avenue_lti_bad_origin():
+    for action, shown in (("https://avenue.mcmaster.ca/d2l/lti/fake", "https://avenue.mcmaster.ca"),
+                          ("https://evil.example/collect?x=1", "https://evil.example"),
+                          ("http://mcmaster.simplesyllabusca.com/ui/lti-login", "http://mcmaster.simplesyllabusca.com"),
+                          ("https://mcmaster.simplesyllabusca.com:8443/ui/lti-login", "https://mcmaster.simplesyllabusca.com"),
+                          ("https://avenue.cllmcmaster.ca@evil.example/ui", "https://evil.example")):
+        web = lti_web(tool_page=lti_form(action, ("id_token", "fake-id-token")))
+        out, calls, text = av_fetch(web)
+        assert not any(r.method == "POST" for r in web.requests), (action, web.urls())
+        assert web.urls()[-1] == CLL + "/d2l/api/le/1.75/333/content/toc", web.urls()  # nothing after the refusal
+        assert calls.categories == [] and calls.files == [], calls.categories
+        assert text == f"outline for {AV_C1}: LTI form posts to {shown}, refused", text
+        assert out["syllabus_login"] is False and out["items"] == av_items(), out
+
+
+# AC25 — a direct Simple Syllabus /doc/<code> link goes to the deferred list; doc_categories() reads it
+def test_fetch_avenue_direct_doc():
+    from sources import avenue
+    from sources.client import Client, LoginNeeded
+
+    topic = {"Title": "Course Outline", "TypeIdentifier": "Link",
+             "Url": SS + "/en-US/doc/l42gfm2l4/Fall-2026-MATH-1B03-C02-Linear-Algebra-I"}
+    web = avenue_web(**{"/d2l/api/le/1.75/333/content/toc": json_reply(av_toc(topic))})
+    out, calls, text = av_fetch(web)
+    assert out["syllabus_docs"] == [{"course": AV_C3, "code": "l42gfm2l4"}], out["syllabus_docs"]
+    assert not any(SS in u for u in web.urls()), web.urls()  # the sync reads the doc after all sources
+    assert calls.categories == [] and calls.files == [] and text == "", text
+    # The sync reads a deferred doc with doc_categories(); the code is encoded as encodeURIComponent() does.
+    web = FakeWeb({("GET", SS + "/api2/doc-full-page-get?code=l42gfm2l4"): json_reply(SS_DOC_JSON),
+                   ("GET", SS + "/api2/doc-full-page-get?code=a%20b%2Fc"): json_reply(SS_DOC_JSON)})
+    assert avenue.doc_categories(Client(transport=web), "l42gfm2l4") == SS_DOC_CATEGORIES
+    assert avenue.doc_categories(Client(transport=web), "a b/c") == SS_DOC_CATEGORIES
+    # With no Simple Syllabus session, api2 answers with HTML: login needed.
+    web = FakeWeb({("GET", SS + "/api2/doc-full-page-get?code=l42gfm2l4"):
+                   web_reply(200, ctype="text/html", body="<p>Sign in</p>")})
+    e = client_error(lambda: avenue.doc_categories(Client(transport=web), "l42gfm2l4"), LoginNeeded)
+    assert e.url == SS + "/api2/doc-full-page-get", e.url
+
+
+# A content or outline failure is logged and costs no items
+def test_fetch_avenue_outline_error_keeps_items():
+    from sources.client import Client
+
+    items = av_items()
+    _, m1, n1 = av_expected(AV_C1, PY_AVENUE)
+    _, m3, n3 = av_expected(AV_C3, PY_AVENUE_TEXT_GRADES)
+    m, n = m1 + m3, n1 + n3
+    toc = CLL + "/d2l/api/le/1.75/111/content/toc"
+    pdf = {"Title": "Outline", "TypeIdentifier": "File", "Url": "/content/enforced/333/outline.pdf"}
+    cases = [
+        ({"/d2l/api/le/1.75/111/content/toc": web_reply(500, ctype="application/json", body="{}")}, None,
+         f"content for {AV_C1}: 500 from {toc}"),
+        ({"/d2l/api/le/1.75/111/content/toc": web_reply(200, ctype="text/html", body="<p>Log in</p>")}, None,
+         f"content for {AV_C1}: login needed: {toc}"),
+        ({"/d2l/api/le/1.75/333/content/toc": json_reply(av_toc(pdf)),
+          pdf["Url"]: web_reply(404, ctype="text/html", body="no")}, None,
+         f"outline for {AV_C3}: 404 from {CLL}{pdf['Url']}"),
+        # A callback error (for example a PDF with no categories) gives only the class name in the log.
+        ({"/d2l/api/le/1.75/333/content/toc": json_reply(av_toc(pdf)),
+          pdf["Url"]: web_reply(200, ctype="application/pdf", body=b"%PDF-fake")}, ValueError("fake-detail"),
+         f"outline for {AV_C3}: ValueError"),
+    ]
+    for replace, fail, log_text in cases:
+        web = avenue_web(**replace)
+        out, calls, text = av_fetch(web, av_calls(fail))
+        assert out["items"] == items, (log_text, out["items"])
+        assert out["category_marks"] == m and out["course_info"] == n, out
+        assert text == log_text, text
+        assert out["syllabus_login"] is False
+    # The second course is still read after an outline error of the first course.
+    web = lti_web(tool_page=web_reply(500, ctype="text/html", body="no"))
+    out, calls, text = av_fetch(web)
+    assert out["items"] == items and web.urls()[-1] == CLL + "/d2l/api/le/1.75/333/content/toc", web.urls()
+    assert text == f"outline for {AV_C1}: 500 from {CLL}/d2l/le/lti/111/toolLaunch/45/678", text
+
+
+# AC43 input — a login page in the Simple Syllabus LTI replay does not fail the Avenue source; it is a flag
+def test_fetch_avenue_syllabus_login_flag():
+    items = av_items()
+    sso = SS + "/api2/doc-full-page-get"
+    cases = [  # api2 answers with HTML, then an LTI hop that ends at the Avenue login
+        (lti_web(ss={"/api2/doc-full-page-get?code=ab12cd": web_reply(200, ctype="text/html", body="<p>Sign in</p>")}),
+         f"outline for {AV_C1}: login needed: {sso}"),
+        (lti_web(ss={("POST", "/ui/lti-launch"): web_reply(302, location=CLL + "/d2l/login?target=fake-t")}),
+         f"outline for {AV_C1}: login needed: {SS}/ui/lti-launch"),
+    ]
+    cases[1][0].routes[("GET", CLL + "/d2l/login?target=fake-t")] = web_reply(200, ctype="text/html", body="<form>")
+    for web, log_text in cases:
+        out, calls, text = av_fetch(web)
+        assert out["syllabus_login"] is True, out
+        assert out["items"] == items and calls.categories == [], out["items"]
+        assert text == log_text, text
+    # The chain goes through the Simple Syllabus /ui/lti-login page: that path is not a login page.
+    out, calls, _ = av_fetch(lti_web())
+    assert out["syllabus_login"] is False and calls.categories == [(AV_C1, SS_DOC_CATEGORIES)]
+    # A login page for an outline file of Avenue is not a Simple Syllabus login.
+    pdf = {"Title": "Outline", "TypeIdentifier": "File", "Url": "/content/enforced/111/outline.pdf"}
+    web = avenue_web(**{"/d2l/api/le/1.75/111/content/toc": json_reply(av_toc(pdf)),
+                        pdf["Url"]: web_reply(401, ctype="text/html", body="no")})
+    out, calls, text = av_fetch(web)
+    assert out["syllabus_login"] is False and out["items"] == items, out
+    assert text == f"outline for {AV_C1}: login needed: {CLL}{pdf['Url']}", text
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
