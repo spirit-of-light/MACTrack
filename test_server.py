@@ -3294,6 +3294,404 @@ def test_cookie_merge_newer_wins():
             == ["fake-first"]
 
 
+# ---- Spec MCT-001 Step 5: the HTTP client ---------------------------------------------------------
+# All replies come from a fake transport. No test sends a request to a site (AC60).
+
+class FakeWeb:
+    """A fake transport: it maps (method, URL) to a synthetic Reply, or to a function of the Request
+    that gives one, and records each Request. A request with no reply is a test failure."""
+
+    def __init__(self, routes):
+        self.routes, self.requests = routes, []
+
+    def __call__(self, req):
+        self.requests.append(req)
+        reply = self.routes.get((req.method, req.url))
+        if reply is None:
+            raise AssertionError(f"FakeWeb: no reply for {req.method} {req.url}")
+        return reply(req) if callable(reply) else reply
+
+    def urls(self):
+        return [r.url for r in self.requests]
+
+
+def web_reply(status=200, body=b"", ctype=None, location=None, cookies=()):
+    from sources.client import Reply
+
+    headers = [("Content-Type", ctype)] if ctype else []
+    if location:
+        headers.append(("Location", location))
+    headers += [("Set-Cookie", c) for c in cookies]
+    return Reply(status, headers, body.encode() if isinstance(body, str) else body)
+
+
+def client_error(fn, kind=None):
+    """Call fn, and give the FetchError or LoginNeeded that it raises (of class kind, when given)."""
+    from sources.client import FetchError, LoginNeeded
+
+    try:
+        fn()
+    except (FetchError, LoginNeeded) as e:
+        assert kind is None or isinstance(e, kind), (type(e).__name__, str(e))
+        return e
+    raise AssertionError("no FetchError or LoginNeeded")
+
+
+class Clock:
+    """A fake clock that gives start, start + step, start + 2 * step, and so on."""
+
+    def __init__(self, start=QB_UPDATED, step=1.0):
+        self.t, self.step = start - step, step
+
+    def __call__(self):
+        self.t += self.step
+        return self.t
+
+
+CLL = "https://avenue.cllmcmaster.ca"
+
+
+# AC21 — a URL that is not https gets no request, and the caller gets an error
+def test_client_https_only():
+    from sources.client import Client, FetchError, Refused
+
+    assert issubclass(Refused, FetchError)
+    for url in ("http://avenue.cllmcmaster.ca/d2l/home", "ftp://avenue.cllmcmaster.ca/x",
+                "file:///etc/passwd", "avenue.cllmcmaster.ca/d2l/home", "HTTP://www.childsmath.ca/"):
+        web = FakeWeb({})
+        client = Client(transport=web)
+        for call in (lambda: client.get(url), lambda: client.json(url),
+                     lambda: client.request("POST", url, data={"a": "b"})):
+            client_error(call, Refused)
+        assert web.requests == [], (url, web.urls())
+    # An upper-case scheme is still https.
+    web = FakeWeb({("GET", "HTTPS://www.childsmath.ca/x"): web_reply(body="hi")})
+    assert Client(transport=web).get("HTTPS://www.childsmath.ca/x").text() == "hi"
+
+
+# AC22 and risk R7 — a redirect to a host that is not one of the seven hosts is not followed;
+# a redirect between allowed hosts is followed, one hop at a time
+def test_client_redirect_allowlist():
+    from sources.client import Client, Refused, check_url
+
+    bad = ["https://evil.example/x", "https://evil.avenue.mcmaster.ca/d2l/home",
+           "https://avenue.mcmaster.ca@evil.example/", "https://avenue.mcmaster.ca.evil.example/",
+           "http://avenue.mcmaster.ca/d2l/home", "https://avenue.mcmaster.ca:8443/d2l/home",
+           "https://avenue.mcmaster.ca./d2l/home", "https://user:fake-pw@avenue.mcmaster.ca/",
+           "https://notavenue.mcmaster.ca/", "https://crowdmark.com/", "//evil.example/x",
+           "https://avenue.mcmaster.ca:bad/"]
+    for location in bad:
+        web = FakeWeb({("GET", CLL + "/d2l/home"): web_reply(302, location=location)})
+        e = client_error(lambda: Client(transport=web).get(CLL + "/d2l/home"), Refused)
+        assert web.urls() == [CLL + "/d2l/home"], (location, web.urls())
+        assert "evil" not in " ".join(web.urls())
+        assert "fake-pw" not in str(e), str(e)
+    for url in bad[:-3] + ["https://avenue.mcmaster.ca:bad/"]:
+        client_error(lambda: check_url(url), Refused)
+    for url in ("https://AVENUE.mcmaster.ca/x", "https://avenue.mcmaster.ca:443/x", "https://login.microsoftonline.com/",
+                "https://mcmaster.simplesyllabusca.com/doc/x", "https://www.childsmath.ca/", "https://app.crowdmark.com/"):
+        check_url(url)
+    # Allowed hosts: an absolute and a relative Location, with 302, 303, 307 and 301.
+    web = FakeWeb({
+        ("GET", CLL + "/d2l/home"): web_reply(302, location="https://avenue.mcmaster.ca/login.php?target=%2Fd2l"),
+        ("GET", "https://avenue.mcmaster.ca/login.php?target=%2Fd2l"):
+            web_reply(303, location="https://login.microsoftonline.com/t/saml2?SAMLRequest=fake-req"),
+        ("GET", "https://login.microsoftonline.com/t/saml2?SAMLRequest=fake-req"):
+            web_reply(307, location="/t/next"),
+        ("GET", "https://login.microsoftonline.com/t/next"): web_reply(301, location=CLL + "/d2l/home/6606"),
+        ("GET", CLL + "/d2l/home/6606"): web_reply(200, body="home"),
+    })
+    r = Client(transport=web).get(CLL + "/d2l/home")
+    assert (r.status, r.url, r.text()) == (200, CLL + "/d2l/home/6606", "home"), r
+    assert web.urls() == [CLL + "/d2l/home", "https://avenue.mcmaster.ca/login.php?target=%2Fd2l",
+                          "https://login.microsoftonline.com/t/saml2?SAMLRequest=fake-req",
+                          "https://login.microsoftonline.com/t/next", CLL + "/d2l/home/6606"], web.urls()
+    # follow=False gives the redirect itself, with no second request.
+    web = FakeWeb({("GET", CLL + "/a"): web_reply(302, location="https://evil.example/")})
+    r = Client(transport=web).request("GET", CLL + "/a", follow=False)
+    assert (r.status, r.header("location"), len(web.requests)) == (302, "https://evil.example/", 1)
+
+
+# The method after a redirect is the method of a browser: 303, and 301 or 302 after a POST, give GET
+# with no body; 307 and 308 keep the method and the body
+def test_client_redirect_methods():
+    from sources.client import Client
+
+    for status, method, has_body in ((303, "GET", False), (302, "GET", False), (301, "GET", False),
+                                     (307, "POST", True), (308, "POST", True)):
+        web = FakeWeb({("POST", CLL + "/form"): web_reply(status, location="/next"),
+                       (method, CLL + "/next"): web_reply(200)})
+        Client(transport=web).request("POST", CLL + "/form", data=[("SAMLResponse", "fake-saml"), ("a", "b c")])
+        first, second = web.requests
+        assert first.body == b"SAMLResponse=fake-saml&a=b+c", first.body
+        assert first.headers["Content-Type"] == "application/x-www-form-urlencoded"
+        assert (second.method, second.body is not None) == (method, has_body), (status, second)
+        assert ("Content-Type" in second.headers) == has_body, (status, list(second.headers))
+
+
+# A redirect loop stops after MAX_REDIRECTS hops with an error; the next hop is not requested
+def test_client_redirect_limit():
+    from sources.client import MAX_REDIRECTS, Client, FetchError
+
+    web = FakeWeb({("GET", f"{CLL}/r{i}"): web_reply(302, location=f"/r{i + 1}") for i in range(MAX_REDIRECTS + 5)})
+    client_error(lambda: Client(transport=web).get(CLL + "/r0"), FetchError)
+    assert len(web.requests) == MAX_REDIRECTS + 1, len(web.requests)
+    web.requests.clear()
+    web.routes[("GET", f"{CLL}/r{MAX_REDIRECTS}")] = web_reply(200, body="end")
+    assert Client(transport=web).get(CLL + "/r0").text() == "end"
+
+
+# Risk R10 — a body above the size limit gives an error, not a response
+def test_client_body_limit():
+    from sources.client import MAX_BODY, Client, FetchError
+
+    assert MAX_BODY >= 16 * 1024 * 1024, MAX_BODY  # an outline file of some megabytes is allowed
+    web = FakeWeb({("GET", CLL + "/big?x=fake-q"): web_reply(body=b"x" * 11),
+                   ("GET", CLL + "/small"): web_reply(body=b"x" * 10)})
+    e = client_error(lambda: Client(transport=web, max_body=10).get(CLL + "/big?x=fake-q"), FetchError)
+    assert "?" not in str(e) and "fake-q" not in str(e), str(e)
+    assert Client(transport=web, max_body=10).get(CLL + "/small").body == b"x" * 10
+
+
+# AC23 — each request has the one User-Agent of sources/, which contains QtWebEngine
+def test_client_user_agent():
+    import sources
+    from sources.client import Client
+
+    assert "QtWebEngine" in sources.USER_AGENT and sources.USER_AGENT.startswith("Mozilla/5.0"), sources.USER_AGENT
+    web = FakeWeb({("GET", CLL + "/a"): web_reply(302, location="https://avenue.mcmaster.ca/b"),
+                   ("GET", "https://avenue.mcmaster.ca/b"): web_reply(200, ctype="application/json", body="{}"),
+                   ("POST", CLL + "/c"): web_reply(200)})
+    client = Client(transport=web)
+    client.json(CLL + "/a")
+    client.request("POST", CLL + "/c", data={"k": "v"}, headers={"User-Agent": "other", "user-agent": "other"})
+    assert len(web.requests) == 3
+    for req in web.requests:
+        agents = [v for k, v in req.headers.items() if k.lower() == "user-agent"]
+        assert agents == [sources.USER_AGENT], (req.url, agents)
+
+
+# AC32 — 401, a final login path, or a JSON endpoint with no json Content-Type is LoginNeeded
+def test_client_login_detection():
+    from sources.client import Client, FetchError, LoginNeeded
+
+    web = FakeWeb({
+        ("GET", CLL + "/d2l/api/401"): web_reply(401, ctype="application/json", body="{}"),
+        ("GET", CLL + "/d2l/api/r"): web_reply(302, location="/d2l/login?target=x"),
+        ("GET", CLL + "/d2l/login?target=x"): web_reply(200, ctype="text/html", body="<form>"),
+        ("GET", "https://app.crowdmark.com/sign-in"): web_reply(200, ctype="text/html"),
+        ("GET", "https://app.crowdmark.com/users/SignIn"): web_reply(200, ctype="text/html"),
+        ("GET", "https://www.childsmath.ca/log-in.php"): web_reply(200, ctype="text/html"),
+        ("GET", "https://app.crowdmark.com/api/v2/html"): web_reply(200, ctype="text/html", body="<html>"),
+        ("GET", "https://app.crowdmark.com/api/v2/none"): web_reply(200, body="{}"),
+        ("GET", "https://app.crowdmark.com/api/v2/ok"):
+            web_reply(200, ctype="application/vnd.api+json; charset=utf-8", body='{"data": [1]}'),
+        ("GET", "https://app.crowdmark.com/api/v2/500"): web_reply(500, ctype="application/json", body="{}"),
+        ("GET", "https://app.crowdmark.com/api/v2/bad"): web_reply(200, ctype="application/json", body="<html>"),
+    })
+    client = Client(transport=web)
+    # Case 1: status 401, also for a JSON endpoint.
+    client_error(lambda: client.get(CLL + "/d2l/api/401"), LoginNeeded)
+    client_error(lambda: client.json(CLL + "/d2l/api/401"), LoginNeeded)
+    # Case 2: a redirect to a final path with "login".
+    e = client_error(lambda: client.json(CLL + "/d2l/api/r"), LoginNeeded)
+    assert e.url == CLL + "/d2l/api/r", e.url  # the URL that was asked, as LoginNeeded(url) of background.js
+    # Case 3: a final path with "sign-in", "SignIn" or "log-in".
+    for url in ("https://app.crowdmark.com/sign-in", "https://app.crowdmark.com/users/SignIn",
+                "https://www.childsmath.ca/log-in.php"):
+        client_error(lambda: client.get(url), LoginNeeded)
+    # Case 4: a JSON endpoint whose Content-Type has no "json", or no Content-Type.
+    assert client.get("https://app.crowdmark.com/api/v2/html").text() == "<html>"
+    client_error(lambda: client.json("https://app.crowdmark.com/api/v2/html"), LoginNeeded)
+    client_error(lambda: client.json("https://app.crowdmark.com/api/v2/none"), LoginNeeded)
+    # Not a login: JSON, a 500 and a bad JSON body.
+    assert client.json("https://app.crowdmark.com/api/v2/ok") == {"data": [1]}
+    e = client_error(lambda: client.json("https://app.crowdmark.com/api/v2/500"), FetchError)
+    assert str(e) == "500 from https://app.crowdmark.com/api/v2/500", str(e)
+    client_error(lambda: client.json("https://app.crowdmark.com/api/v2/bad"), FetchError)
+
+
+# AC13 and risk R6 — no error text has the query string of a URL, for example an OAuth code
+def test_client_error_url_no_query():
+    from sources.client import Client, FetchError, LoginNeeded, safe_url
+
+    q = "?code=fake-oauth-code&state=fake-state"
+    web = FakeWeb({
+        ("GET", "https://www.childsmath.ca/a.php" + q): web_reply(500),
+        ("GET", "https://www.childsmath.ca/b.php" + q): web_reply(401),
+        ("GET", "https://login.microsoftonline.com/x" + q):
+            web_reply(302, location="https://www.childsmath.ca/c.php" + q),
+        ("GET", "https://www.childsmath.ca/c.php" + q): web_reply(404),
+        ("GET", "https://login.microsoftonline.com/y" + q): web_reply(302, location="https://evil.example/z" + q),
+        ("GET", "https://app.crowdmark.com/api" + q): web_reply(200, ctype="text/html"),
+        ("GET", "https://app.crowdmark.com/loop" + q): web_reply(302, location="/loop" + q),
+    })
+    client = Client(transport=web, max_redirects=3)
+    errors = [
+        client_error(lambda: client.get("https://www.childsmath.ca/a.php" + q), FetchError),
+        client_error(lambda: client.get("https://www.childsmath.ca/b.php" + q), LoginNeeded),
+        client_error(lambda: client.get("https://login.microsoftonline.com/x" + q), FetchError),
+        client_error(lambda: client.get("https://login.microsoftonline.com/y" + q), FetchError),
+        client_error(lambda: client.json("https://app.crowdmark.com/api" + q), LoginNeeded),
+        client_error(lambda: client.get("https://app.crowdmark.com/loop" + q), FetchError),
+        client_error(lambda: client.get("http://www.childsmath.ca/d.php" + q), FetchError),
+        client_error(lambda: client.get("https://evil.example/e" + q), FetchError),
+    ]
+    for e in errors:
+        text = f"{e} {getattr(e, 'url', '')} {e!r}"
+        assert "?" not in text and "fake-" not in text and "code=" not in text, text
+    assert safe_url("https://user:fake-pw@www.childsmath.ca:443/p.php?code=fake-c#frag") \
+        == "https://www.childsmath.ca:443/p.php"
+
+
+# Input for AC16 and AC61 — the client records each received cookie with the time of receipt,
+# also on a redirect hop, and sends it on the next request
+def test_client_records_set_cookie():
+    from sources.client import Client
+
+    web = FakeWeb({
+        ("GET", "https://avenue.mcmaster.ca/d2l/lp/start"): web_reply(302, location=CLL + "/d2l/home", cookies=[
+            "hostonly=fake-hostonly; Path=/; Secure; HttpOnly",
+            "defpath=fake-defpath",
+            "dom=fake-dom; Domain=.Avenue.McMaster.ca; Max-Age=3600; Path=/d2l",
+            "exp=fake-exp; Expires=Wed, 13 Jan 2027 22:23:01 GMT; SameSite=None",
+            "evil=fake-evil; Domain=evil.example",
+            "tld=fake-tld; Domain=ca",
+            "noequals",
+        ]),
+        ("GET", CLL + "/d2l/home"): web_reply(200, cookies=["d2lSessionVal=fake-cll-session; path=/"]),
+        ("GET", "https://avenue.mcmaster.ca/d2l/lp/next"): web_reply(200),
+    })
+    clock = Clock(step=10.0)
+    client = Client(transport=web, clock=clock)
+    client.get("https://avenue.mcmaster.ca/d2l/lp/start")
+    got = {c.name: (c.host, c.path, c.value, c.secure, c.expires) for c in client.received}
+    assert got == {
+        "hostonly": ("avenue.mcmaster.ca", "/", "fake-hostonly", True, None),
+        "defpath": ("avenue.mcmaster.ca", "/d2l/lp", "fake-defpath", False, None),
+        "dom": (".avenue.mcmaster.ca", "/d2l", "fake-dom", False, int(got["dom"][4])),
+        "exp": ("avenue.mcmaster.ca", "/d2l/lp", "fake-exp", False, 1_799_878_981),
+        "d2lSessionVal": ("avenue.cllmcmaster.ca", "/", "fake-cll-session", False, None),
+    }, got
+    times = {c.name: c.updated for c in client.received}
+    first = [t for n, t in times.items() if n != "d2lSessionVal"]
+    assert len(set(first)) == 1 and times["d2lSessionVal"] > first[0], times  # each response has its own time
+    assert got["dom"][4] == int(first[0]) + 3600, (got["dom"], first)
+    # The received cookies are in the jar and go to the next request of their host and path.
+    client.get("https://avenue.mcmaster.ca/d2l/lp/next")
+    sent = web.requests[-1].headers["Cookie"]
+    assert sent.split("; ") == ["defpath=fake-defpath", "exp=fake-exp", "dom=fake-dom", "hostonly=fake-hostonly"], sent
+    # A Max-Age=0 cookie deletes the jar cookie, and is recorded, so session.json drops the old one.
+    web.routes[("GET", "https://avenue.mcmaster.ca/out")] = web_reply(200, cookies=["hostonly=; Max-Age=0; Path=/"])
+    client.get("https://avenue.mcmaster.ca/out")
+    assert client.received[-1].name == "hostonly" and client.received[-1].expires == 0
+    assert "hostonly" not in {c.name for c in client.cookies()}
+
+
+# The cookie jar sends each cookie only to its own host and path: a .login.microsoftonline.com
+# cookie goes to login.microsoftonline.com and not to an Avenue host
+def test_client_cookie_scope():
+    from sources.session import Cookie
+    from sources.client import Client
+
+    now = QB_UPDATED
+    jar = [Cookie(".login.microsoftonline.com", "ESTSAUTHPERSISTENT", "fake-ests", "/", True, None, now),
+           Cookie("login.microsoftonline.com", "buid", "fake-buid", "/", True, None, now),
+           Cookie("avenue.mcmaster.ca", "SimpleSAML", "fake-ssaml", "/", True, None, now),
+           Cookie("avenue.cllmcmaster.ca", "d2lSessionVal", "fake-cll", "/d2l", True, None, now),
+           Cookie("avenue.cllmcmaster.ca", "old", "fake-old", "/", True, now - 1, now - 100),
+           Cookie("app.crowdmark.com", "cm", "fake-cm", "/", True, None, now)]
+    want = {
+        "https://login.microsoftonline.com/t/saml2": {"ESTSAUTHPERSISTENT=fake-ests", "buid=fake-buid"},
+        "https://avenue.mcmaster.ca/login.php": {"SimpleSAML=fake-ssaml"},
+        CLL + "/d2l/home": {"d2lSessionVal=fake-cll"},
+        CLL + "/d2l": {"d2lSessionVal=fake-cll"},
+        CLL + "/d2lx": set(),
+        CLL + "/": set(),
+        "https://app.crowdmark.com/api/v2/student/courses": {"cm=fake-cm"},
+        "https://mcmaster.simplesyllabusca.com/doc/x": set(),
+        "https://www.childsmath.ca/": set(),
+    }
+    web = FakeWeb({("GET", url): web_reply(200) for url in want})
+    client = Client(cookies=jar, transport=web, clock=lambda: now)
+    for url in want:
+        client.request("GET", url)
+    for req in web.requests:
+        sent = set(req.headers["Cookie"].split("; ")) if "Cookie" in req.headers else set()
+        assert sent == want[req.url], (req.url, sent)
+    # The host rule itself: a host-only cookie does not go to a subdomain; a domain cookie does.
+    from sources.client import domain_match
+
+    assert not domain_match("avenue.mcmaster.ca", "evil.avenue.mcmaster.ca")
+    assert not domain_match(".avenue.mcmaster.ca", "notavenue.mcmaster.ca")
+    assert domain_match(".login.microsoftonline.com", "x.login.microsoftonline.com")
+
+
+# The record types of the client do not show a cookie, a header or a body in repr (AC12)
+def test_client_repr_no_secret():
+    from sources.client import Client, Reply, Request, Response
+
+    secret = "fake-secret-value"
+    web = FakeWeb({("POST", CLL + "/p"): web_reply(200, body=secret, cookies=[f"s={secret}"])})
+    client = Client(transport=web)
+    r = client.request("POST", CLL + "/p", data={"SAMLResponse": secret})
+    for obj in (web.requests[0], r, Reply(200, [("Set-Cookie", secret)], secret.encode()),
+                Request("GET", CLL, {"Cookie": secret}, secret.encode()), *client.received, *client.cookies()):
+        assert secret not in repr(obj) and secret not in str(obj), repr(obj)
+    assert isinstance(r, Response)
+
+
+# The default transport: urllib with no automatic redirect and no cookie handler. A local
+# server on 127.0.0.1 answers, so no request goes to a site (AC60)
+def test_client_urllib_transport():
+    import http.server
+    from sources.client import FetchError, Request, UrllibTransport
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("User-Agent"), self.headers.get("Cookie")))
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.send_header("Set-Cookie", "a=fake-a")
+                self.send_header("Set-Cookie", "b=fake-b")
+                body = b""
+            elif self.path == "/missing":
+                self.send_response(404)
+                body = b"nothing"
+            else:
+                self.send_response(200)
+                body = b"y" * 100
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        t = UrllibTransport(timeout=5, max_body=10)
+        r = t(Request("GET", base + "/redirect", {"User-Agent": "fake-agent", "Cookie": "c=fake-c"}))
+        assert r.status == 302 and ("Location", "/target") in r.headers, r
+        assert [v for k, v in r.headers if k.lower() == "set-cookie"] == ["a=fake-a", "b=fake-b"], r.headers
+        assert seen == [("/redirect", "fake-agent", "c=fake-c")], seen  # the redirect was not followed
+        r = t(Request("GET", base + "/missing", {}))
+        assert (r.status, r.body) == (404, b"nothing"), r
+        r = t(Request("GET", base + "/big", {}))
+        assert r.body == b"y" * 11, len(r.body)  # at most max_body + 1 bytes are read
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    port = srv.server_address[1]  # closed now: a network error has no query in its text
+    e = client_error(lambda: UrllibTransport(timeout=2)(Request("GET", f"http://127.0.0.1:{port}/x?code=fake-c", {})),
+                     FetchError)
+    assert "?" not in str(e) and "fake-c" not in str(e), str(e)
+
 
 if __name__ == "__main__":
     failed = 0
