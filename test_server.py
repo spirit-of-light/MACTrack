@@ -1873,6 +1873,382 @@ def test_manual_untouched_by_sync():
         assert not r["missing"] and (r["title"], r["mark"]) == ("Quiz 9", 1), r
 
 
+# ---- Spec MCT-001 Step 1: sources/ package, HTML helpers, childsmath and Simple Syllabus port ----
+# AC57: one Python test for each test_extension.js case, with the same fixtures and expected values.
+
+PY_COURSE = "Math 1B03 F26"
+PY_WITH_ANSWERS = ["(with", "answers", ", and", "marks", ")"]
+PY_ADMIN_LINES = [
+    "Student administration",
+    "Assignment #4", "(Due date: 11:59pm on Tuesday October 20)", "3/8",
+    "Matlab Lab #2", "(Due date: 9:00am on Monday November 2)", "0/4",
+    "Assignment #1", "(Due date: 11:59pm on Tuesday September 22)", "5/8", *PY_WITH_ANSWERS,
+    "Assignment #2", "(Due date: 12:30pm on Friday October 2)", "8/8",
+    "Assignment #5", "0/8",
+]
+PY_MARKS_LINES = [
+    "Marks",
+    "Assignment #1:", "7/8",
+    "Assignment #2:", "12.5/15",
+    "Assignment #4:", "Marks for the class not posted yet.",
+    "Test #1 Mark:", "31/40",
+    "Subject:", "Send",
+]
+# Live 0.1.2 bug: an expired childsmath session serves its login page (HTTP 200) for student_admin.php.
+PY_CM_LOGIN_PAGE = ["Childsmath", "Welcome to the McMaster Mathematics online system", "MacID login",
+                    "Please sign in with your MacID to continue."]
+PY_CM_ADMIN_PAGE = ["Student Admin Page", "smithj", "Log Out", "Your Courses:", "Math 1B03 F26",
+                    "Assignment #1", "(Due date: 11:59pm on Tuesday September 22)", "0/8"]
+
+
+def py_items():
+    from sources import parse
+
+    return parse.childsmath_items(PY_ADMIN_LINES, PY_COURSE)
+
+
+def py_by_title(items):
+    return {i["title"]: i for i in items}
+
+
+def py_marked():
+    from sources import parse
+
+    return py_by_title(parse.apply_marks(py_items(), parse.parse_marks(PY_MARKS_LINES)))
+
+
+# AC25 — childsmath items: titles, course label, unique stable source_id
+def test_py_childsmath_items_ids():
+    items = py_items()
+    assert [i["title"] for i in items] == ["Assignment #4", "Matlab Lab #2", "Assignment #1", "Assignment #2", "Assignment #5"]
+    assert all(i["course"] == PY_COURSE for i in items), items
+    ids = [i["source_id"] for i in items]
+    assert len(set(ids)) == len(ids), f"source_id not unique: {ids}"
+    assert [i["source_id"] for i in py_items()] == ids, "source_id not stable across runs"
+
+
+# AC25 — due date and time when the line shows one, none otherwise
+def test_py_childsmath_due():
+    t = py_by_title(py_items())
+    assert t["Assignment #4"]["due"] == "2026-10-20T23:59"
+    assert t["Matlab Lab #2"]["due"] == "2026-11-02T09:00"
+    assert t["Assignment #2"]["due"] == "2026-10-02T12:30"
+    assert not t["Assignment #5"]["due"], t["Assignment #5"]
+
+
+# AC59 — progress value kept as-is
+def test_py_childsmath_progress():
+    t = py_by_title(py_items())
+    assert t["Assignment #4"]["progress"] == "3/8"
+    assert t["Matlab Lab #2"]["progress"] == "0/4"
+
+
+# AC60 — "(with answers, and marks)" marks the item closed
+def test_py_childsmath_closed():
+    t = py_by_title(py_items())
+    assert t["Assignment #1"].get("closed") is True
+    assert not t["Assignment #4"].get("closed")
+    assert not t["Assignment #2"].get("closed")
+
+
+# AC70 — done = closed, or progress a/b with a = b
+def test_py_childsmath_done():
+    t = py_by_title(py_items())
+    assert t["Assignment #1"].get("done") is True, "closed (5/8) not done"
+    assert t["Assignment #2"].get("done") is True, "8/8 not done"
+    assert not t["Assignment #4"].get("done"), "3/8 done"
+    assert not t["Matlab Lab #2"].get("done"), "0/4 done"
+    assert not t["Assignment #5"].get("done"), "0/8 done"
+
+
+# AC69 — due_date("11:59pm on Tuesday October 20", "F26") is 2026-10-20 23:59
+def test_py_childsmath_due_date():
+    from sources import parse
+
+    assert parse.due_date("11:59pm on Tuesday October 20", "F26") == "2026-10-20T23:59"
+    assert parse.due_date("9:00am on Monday November 2", "F26") == "2026-11-02T09:00"
+    assert parse.due_date("12:30pm on Friday October 2", "F26") == "2026-10-02T12:30"
+
+
+# Session default — term letter and two digits give year 20yy (W27 -> 2027)
+def test_py_childsmath_term_year():
+    from sources import parse
+
+    assert parse.due_date("11:59pm on Tuesday March 2", "Math 1B03 W27") == "2027-03-02T23:59"
+    assert parse.due_date("12:00am on Monday May 3", "S27") == "2027-05-03T00:00"
+
+
+# AC71 — marks-page label matched by normalized title; a/b (decimals) gives mark/out_of
+def test_py_childsmath_marks_match():
+    t = py_marked()
+    assert [t["Assignment #1"]["mark"], t["Assignment #1"]["out_of"]] == [7, 8]
+    assert [t["Assignment #2"]["mark"], t["Assignment #2"]["out_of"]] == [12.5, 15]
+
+
+# AC76 — "Marks for the class not posted yet." sets no mark (no key, which would overwrite the stored mark)
+def test_py_childsmath_not_posted():
+    from sources import parse
+
+    entry = next((m for m in parse.parse_marks(PY_MARKS_LINES) if "Assignment #4" in m["label"]), None)
+    assert entry, "no entry for the not-posted label"
+    assert "mark" not in entry, entry
+    it = py_marked()["Assignment #4"]
+    assert "mark" not in it, f"item carries a mark key, which would overwrite the stored mark: {it}"
+
+
+# AC71 — only label lines followed by a/b or "not posted" become marks
+def test_py_childsmath_mark_lines():
+    from sources import parse
+
+    labels = [m["label"] for m in parse.parse_marks(PY_MARKS_LINES)]
+    assert len(labels) == 4, labels
+    assert not any("Subject" in l for l in labels), f"email form parsed as a mark: {labels}"
+
+
+# AC77 — an unmatched "Test #N Mark:" creates a new test item with no due
+def test_py_childsmath_new_test_item():
+    from sources import parse
+
+    items = parse.apply_marks(py_items(), parse.parse_marks(PY_MARKS_LINES))
+    t = py_by_title(items).get("Test #1")
+    assert t, f"no Test #1 item in {[i['title'] for i in items]}"
+    assert t["kind"] == "test"
+    assert not t.get("due"), t
+    assert [t["mark"], t["out_of"]] == [31, 40]
+    assert t["course"] == PY_COURSE
+    assert len({i["source_id"] for i in items}) == len(items), "new item reuses a source_id"
+
+
+# Bug 2 — the childsmath course label is the last course-label line before the first item title
+def test_py_bug2_label():
+    from sources import parse
+
+    lines = ["Your Courses:", "Math 1A03/1ZA3 F26", "Math 1B03 F26", "Math 1B03 F26",
+             "Assignment #1", "(Due date: 11:59pm on Tuesday September 22)", "0/8",
+             "Assignment #2", "(Due date: 11:59pm on Tuesday October 6)", "2/8"]
+    items = parse.childsmath_items(lines)
+    assert [i["title"] for i in items] == ["Assignment #1", "Assignment #2"]
+    assert all(i["course"] == "Math 1B03 F26" for i in items), items
+    assert items[0]["due"] == "2026-09-22T23:59"
+
+
+# Bug 2 — two childsmath areas with the same titles give distinct source_ids
+def test_py_bug2_two_areas():
+    from sources import parse
+
+    def area(label):
+        return parse.childsmath_items(["Your Courses:", label, "Assignment #1", "0/8", "Assignment #2", "0/8"])
+
+    ids = [i["source_id"] for i in area("Math 1B03 F26") + area("Math 1ZA3 F26")]
+    assert len(set(ids)) == 4, f"source_ids collide: {ids}"
+
+
+# Bug — the childsmath login page served as 200 is recognised as logged out
+def test_py_childsmath_login_page():
+    from sources import parse
+
+    assert parse.childsmath_logged_out(PY_CM_LOGIN_PAGE) is True
+    assert parse.childsmath_logged_out([" MacID Login "]) is True, "whitespace and case"
+
+
+# Bug — the childsmath admin page, also without a course label, is not logged out
+def test_py_childsmath_admin_not_logged_out():
+    from sources import parse
+
+    assert parse.childsmath_logged_out(PY_CM_ADMIN_PAGE) is False
+    assert parse.childsmath_logged_out(["Student Admin Page", "smithj", "Log Out", "Your Courses:"]) is False
+    # An admin page that mentions MacID is still the admin page.
+    assert parse.childsmath_logged_out(["Student Admin Page", "Log Out", "Your MacID: smithj"]) is False
+    assert parse.childsmath_logged_out([]) is False, "an empty page is not evidence of a login page"
+
+
+# AC55 — ss_categories: % rows become {name, weights: [raw strings]}; other rows dropped
+def test_py_ss_categories():
+    from sources import parse
+
+    rows = [
+        ["Component", "Scheme A", "Scheme B"],
+        ["Term Test 1", "10%", "15%"],
+        ["Final Exam", "40-55%**", "45%"],
+        ["Notes", "see the policy below"],
+    ]
+    assert parse.ss_categories(rows) == [
+        {"name": "Term Test 1", "weights": ["10%", "15%"]},
+        {"name": "Final Exam", "weights": ["40-55%**", "45%"]},
+    ]
+
+
+# Live bug — only percent-token cells are weights; a sentence that mentions % is dropped
+def test_py_ss_categories_pct_cells():
+    from sources import parse
+
+    rows = [
+        ["Prelab Quizzes", "Each prelab quiz is graded within the Stemble platform and worth 1.5 % of your final grade."],
+        ["Labs", "1.5 %", "see notes"],
+        ["Bonus", "0-5%**"],
+        ["Final Exam", "40-55%**", "45%"],
+        ["Assignments", "10%"],
+    ]
+    assert parse.ss_categories(rows) == [
+        {"name": "Labs", "weights": ["1.5 %"]},
+        {"name": "Bonus", "weights": ["0-5%**"]},
+        {"name": "Final Exam", "weights": ["40-55%**", "45%"]},
+        {"name": "Assignments", "weights": ["10%"]},
+    ]
+
+
+# AC54 — ss_code: doc code from the sso-redirect URL, "/doc/" stripped
+def test_py_ss_code():
+    from sources import parse
+
+    base = "https://mcmaster.simplesyllabusca.com/en-US/sso-redirect?doc_url="
+    assert parse.ss_code(base + "/doc/abc123XYZ") == "abc123XYZ"
+    assert parse.ss_code(base + "%2Fdoc%2Fq9w8e7") == "q9w8e7"
+    assert not parse.ss_code("https://mcmaster.simplesyllabusca.com/ui/lti-login"), "code from a URL without doc_url"
+
+
+# Fix — ss_code: doc code from a direct Simple Syllabus doc link (MATH 1B03 outline)
+def test_py_ss_code_direct():
+    from sources import parse
+
+    assert parse.ss_code("https://mcmaster.simplesyllabusca.com/en-US/doc/l42gfm2l4/Fall-2026-MATH-1B03-C02-CLEMENE-Linear-Algebra-I") == "l42gfm2l4"
+    assert parse.ss_code("https://mcmaster.simplesyllabusca.com/doc/abc123") == "abc123"
+    assert not parse.ss_code("https://example.com/en-US/doc/l42gfm2l4/x"), "doc path on another host is not a Simple Syllabus doc"
+    assert not parse.ss_code("/d2l/common/dialogs/quickLink/quickLink.d2l?ou=1&type=lti"), "a relative Avenue link has no doc code"
+
+
+# Quick — ss_doc_codes: Simple Syllabus doc codes from page links (MATH 1A03 outline on childsmath)
+def test_py_ss_doc_codes():
+    from sources import parse
+
+    assert parse.ss_doc_codes([
+        "https://www.childsmath.ca/childsa/forms/1zStuff/student_admin.php",
+        "https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1A03",
+        "https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1A03#grading",
+        "mailto:someone@mcmaster.ca",
+        "not a url",
+    ]) == ["zz99abc"]
+    assert parse.ss_doc_codes([]) == []
+
+
+# AC54 — tool_launch_path: escaped toolLaunch path found in componentLaunch HTML, &amp; unescaped
+def test_py_tool_launch_path():
+    from sources import parse
+
+    html = "<html><script>var x = \"/d2l/home\"; launch('/d2l/le/lti/123/toolLaunch/45/678?resourceCode=MCM-SS-1&amp;ou=123');</script></html>"
+    assert parse.tool_launch_path(html) == "/d2l/le/lti/123/toolLaunch/45/678?resourceCode=MCM-SS-1&ou=123"
+    assert not parse.tool_launch_path("<html><body>no launch here</body></html>")
+
+
+# AC25 — text_lines gives the trimmed, non-empty text nodes under <body>, as textLines() with DOMParser
+def test_html_text_lines():
+    from sources import html, parse
+
+    page = """<!DOCTYPE html><html><head><title>Student admin</title>
+      <script>var t = "head script";</script><style>p { color: red }</style></head>
+      <body><h1>Student&nbsp;Admin Page</h1><!-- note -->
+      <p>Math 1B03 F26</p>
+      <p><b>Assignment #4</b><br>(Due date: 11:59pm on Tuesday October 20)<br/>  3/8  </p>
+      <p>Tom &amp; Jerry &lt;3</p><p>a < b</p><p>one<!-- c -->two</p>
+      <img src="x.png"><script>var s = 1;</script></body></html>"""
+    assert html.text_lines(page) == [
+        "Student\xa0Admin Page", "Math 1B03 F26", "Assignment #4",
+        "(Due date: 11:59pm on Tuesday October 20)", "3/8", "Tom & Jerry <3", "a < b", "one", "two",
+        "var s = 1;",  # a script in <body> is a text node for the DOM TreeWalker too
+    ]
+    assert html.text_lines("Your Courses:<p>Math 1B03 F26</p>") == ["Your Courses:", "Math 1B03 F26"], "no <body> tag"
+    assert html.text_lines("<head><title>only head</title></head>") == []
+    lines = html.text_lines(page)
+    assert parse.childsmath_label(lines) == "Math 1B03 F26"
+    assert parse.childsmath_items(lines)[0]["due"] == "2026-10-20T23:59"
+
+
+# AC28 — links resolves each <a href> against the page URL, as a.href does
+def test_html_links():
+    from sources import html, parse
+
+    url = "https://www.childsmath.ca/childsa/forms/1zStuff/announce.php"
+    page = """<body><a href="student_admin.php">admin</a><a href=" ../main_intro.php ">main</a>
+      <a name="top">no href</a><a href="/childsa/x.php?a=1&amp;b=2">x</a>
+      <a href="https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1A03">outline</a>
+      <A HREF="mailto:someone@mcmaster.ca">mail</A><a href="">self</a></body>"""
+    got = html.links(page, url)
+    assert got == [
+        "https://www.childsmath.ca/childsa/forms/1zStuff/student_admin.php",
+        "https://www.childsmath.ca/childsa/forms/main_intro.php",
+        "https://www.childsmath.ca/childsa/x.php?a=1&b=2",
+        "https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1A03",
+        "mailto:someone@mcmaster.ca",
+        url,
+    ], got
+    assert parse.ss_doc_codes(got) == ["zz99abc"]
+
+
+# AC55 — table_rows gives the th and td text of each `table tr`, as textContent does
+def test_html_table_rows():
+    from sources import html, parse
+
+    page = """<p>Grading</p><tr><td>not in a table</td></tr>
+      <table><thead><tr><th>Component</th><th>Scheme&nbsp;A</th></tr></thead>
+      <tbody><tr><td><b>Term</b> Test 1</td><td>10%</td></tr>
+      <tr><td>Final Exam<td>40-55%**<tr><td>Labs &amp; quizzes</td><td>1.5 %</td></tr>
+      <tr><td>Bonus<table><tr><td>inner</td></tr></table></td><td>0-5%**</td></tr></tbody></table>
+      <table><td>implied row</td><td>5%</td></table>"""
+    rows = html.table_rows(page)
+    assert rows == [
+        ["Component", "Scheme\xa0A"],
+        ["Term Test 1", "10%"],
+        ["Final Exam", "40-55%**"],
+        ["Labs & quizzes", "1.5 %"],
+        ["Bonusinner", "0-5%**"],
+        ["inner"],
+        ["implied row", "5%"],
+    ], rows
+    assert parse.ss_categories(rows)[0] == {"name": "Term Test 1", "weights": ["10%"]}
+
+
+# AC26, AC37 — first_form gives the first form, its action resolved against the page URL, and its input[name] fields
+def test_html_first_form():
+    from sources import html
+
+    url = "https://login.microsoftonline.com/tenant/saml2"
+    page = """<input name="outside" value="no"><body onload="document.forms[0].submit()">
+      <FORM method="POST" action="https://avenue.mcmaster.ca/simplesaml/module.php/saml/sp/saml2-acs.php/avenue">
+      <input type="hidden" name="SAMLResponse" value="fake-saml">
+      <input type="hidden" name="RelayState" value="a&amp;b"/><input type="submit" value="Go">
+      <input name="empty"></FORM><form action="/second"><input name="no" value="x"></form></body>"""
+    form = html.first_form(page, url)
+    assert form == {
+        "action": "https://avenue.mcmaster.ca/simplesaml/module.php/saml/sp/saml2-acs.php/avenue",
+        "method": "post",
+        "fields": [("SAMLResponse", "fake-saml"), ("RelayState", "a&b"), ("empty", "")],
+    }, form
+    rel = html.first_form('<form action="../ltiLaunch"><input name="id_token" value="fake-t"></form>',
+                          "https://avenue.cllmcmaster.ca/d2l/le/lti/1/toolLaunch")
+    assert rel["action"] == "https://avenue.cllmcmaster.ca/d2l/le/lti/ltiLaunch" and rel["method"] == "get", rel
+    assert html.first_form("<form><input name=a></form>", url)["action"] == url, "a form with no action posts to the page URL"
+    assert html.first_form("<p>no form</p>", url) is None
+
+
+# AC1 — the sources/ package imports only the Python standard library
+def test_sources_stdlib_only():
+    import ast
+
+    files = sorted((ROOT / "sources").glob("*.py"))
+    assert files and (ROOT / "sources" / "__init__.py") in files, files
+    bad = []
+    for f in files:
+        for node in ast.walk(ast.parse(f.read_text(), str(f))):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module]
+            else:
+                continue
+            bad += [f"{f.name}: {n}" for n in names if n.split(".")[0] not in sys.stdlib_module_names]
+    assert not bad, f"non-stdlib imports: {bad}"
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
