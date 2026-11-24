@@ -2248,6 +2248,374 @@ def test_sources_stdlib_only():
             bad += [f"{f.name}: {n}" for n in names if n.split(".")[0] not in sys.stdlib_module_names]
     assert not bad, f"non-stdlib imports: {bad}"
 
+# ---- Spec MCT-001 Step 2: Avenue and Crowdmark port, and a differential check against parse.js ----
+# AC57: one Python test for each test_extension.js case, with the same fixtures and expected values.
+
+PY_AVENUE = {
+    "folders": [
+        {"Id": 11, "Name": "Assignment 1", "DueDate": "2026-10-01T03:59:00.000Z", "GradeItemId": 101, "Assessment": {"ScoreDenominator": 20}},
+        {"Id": 12, "Name": "Assignment 2", "DueDate": "2026-10-15T03:59:00.000Z", "GradeItemId": 102, "Assessment": {"ScoreDenominator": 20}},
+        {"Id": 13, "Name": "Lab Report", "DueDate": None, "GradeItemId": None, "Assessment": {"ScoreDenominator": 10}},
+    ],
+    "subs": {
+        11: [{"Status": 2, "Submissions": [{"SubmissionDate": "2026-09-30T20:00:00.000Z"}], "Feedback": {"Score": 18, "IsGraded": True}, "CompletionDate": None}],
+        12: [{"Status": 1, "Submissions": [{"SubmissionDate": "2026-10-14T20:00:00.000Z"}], "Feedback": {"Score": 5, "IsGraded": False}, "CompletionDate": None}],
+        13: [{"Status": 0, "Submissions": [], "Feedback": None, "CompletionDate": None}],
+    },
+    "quizzes": [
+        {"QuizId": 501, "Name": "Quiz 1", "DueDate": "2026-10-05T03:59:00.000Z", "GradeItemId": 201},
+        {"QuizId": 502, "Name": "Quiz 2 - Kinetics", "DueDate": "2026-10-12T03:59:00.000Z", "GradeItemId": None},
+        {"QuizId": 504, "Name": "Quiz 4", "DueDate": None, "GradeItemId": 204},
+    ],
+    "grades": [
+        {"Id": 101, "Name": "Assignment 1", "MaxPoints": 20, "Weight": 5, "GradeType": "Numeric"},
+        {"Id": 102, "Name": "Assignment 2", "MaxPoints": 20, "Weight": 5, "GradeType": "Numeric"},
+        {"Id": 201, "Name": "Quiz 1", "MaxPoints": 10, "Weight": 2, "GradeType": "Numeric"},
+        {"Id": 202, "Name": "Quiz 2: Kinetics", "MaxPoints": 10, "Weight": 2, "GradeType": "Numeric"},
+        {"Id": 204, "Name": "Quiz 4 (practice)", "MaxPoints": 10, "Weight": 0, "GradeType": "Numeric"},
+        {"Id": 206, "Name": "Quiz 4", "MaxPoints": 10, "Weight": 3, "GradeType": "Numeric"},
+        {"Id": 301, "Name": "Participation Bonus", "MaxPoints": 5, "Weight": 1, "GradeType": "Numeric"},
+        {"Id": 302, "Name": "Midterm", "MaxPoints": 50, "Weight": 25, "GradeType": "Numeric"},
+    ],
+    "values": [
+        {"GradeObjectIdentifier": "101", "GradeObjectName": "Assignment 1", "GradeObjectTypeName": "Numeric", "PointsNumerator": 17, "PointsDenominator": 20},
+        {"GradeObjectIdentifier": "102", "GradeObjectName": "Assignment 2", "GradeObjectTypeName": "Numeric", "PointsNumerator": 15, "PointsDenominator": 20},
+        {"GradeObjectIdentifier": "201", "GradeObjectName": "Quiz 1", "GradeObjectTypeName": "Numeric", "PointsNumerator": 8, "PointsDenominator": 10},
+        {"GradeObjectIdentifier": "202", "GradeObjectName": "Quiz 2: Kinetics", "GradeObjectTypeName": "Numeric", "PointsNumerator": 9, "PointsDenominator": 10},
+        {"GradeObjectIdentifier": "206", "GradeObjectName": "Quiz 4", "GradeObjectTypeName": "Numeric", "PointsNumerator": 7, "PointsDenominator": 10},
+        {"GradeObjectIdentifier": "302", "GradeObjectName": "Midterm", "GradeObjectTypeName": "Numeric", "PointsNumerator": 41, "PointsDenominator": 50},
+        {"GradeObjectIdentifier": "9001", "GradeObjectName": "Online Homework", "GradeObjectTypeName": "Category", "PointsNumerator": 45, "PointsDenominator": 50},
+    ],
+}
+# Bug 1: a Fall 2026 course with old dropbox and quiz rows from a copied course shell.
+PY_AVENUE_OLD_ROWS = {
+    "code": "MATH_1B03_x_2269",
+    "folders": [
+        {"Id": 71, "Name": "Old Assignment 1", "DueDate": "2024-10-29T03:59:00.000Z", "GradeItemId": None, "Assessment": {"ScoreDenominator": 10}},
+        {"Id": 72, "Name": "Old Assignment 2", "DueDate": "2024-12-07T04:59:00.000Z", "GradeItemId": None, "Assessment": {"ScoreDenominator": 10}},
+        {"Id": 73, "Name": "Assignment 1", "DueDate": "2026-10-01T03:59:00.000Z", "GradeItemId": None, "Assessment": {"ScoreDenominator": 10}},
+        {"Id": 74, "Name": "Reflection", "DueDate": None, "GradeItemId": None, "Assessment": {"ScoreDenominator": 5}},
+    ],
+    "subs": {71: [], 72: [], 73: [], 74: []},
+    "quizzes": [{"QuizId": 81, "Name": "Old Quiz", "DueDate": "2025-03-01T03:59:00.000Z", "GradeItemId": None}],
+}
+PY_AVENUE_SANDBOX = {
+    "code": "SANDBOX_TEST_2263",
+    "folders": [{"Id": 75, "Name": "Old Sandbox Task", "DueDate": "2019-01-01T00:00:00.000Z", "GradeItemId": None, "Assessment": {"ScoreDenominator": 1}}],
+    "subs": {75: []},
+}
+PY_AVENUE_MARKED = {
+    "grades": [{"Id": 601, "Name": "Lab 1: Excel Exercises", "MaxPoints": 1, "GradeType": "Numeric"},
+               {"Id": 602, "Name": "Lab 2", "MaxPoints": 5, "GradeType": "Numeric"},
+               {"Id": 603, "Name": "Lab 3", "MaxPoints": 5, "GradeType": "Numeric"}],
+    "values": [{"GradeObjectIdentifier": "601", "GradeObjectTypeName": "Numeric", "PointsNumerator": 1, "PointsDenominator": 1},
+               {"GradeObjectIdentifier": "602", "GradeObjectTypeName": "Numeric", "PointsNumerator": 0, "PointsDenominator": 5}],
+}
+PY_AVENUE_TEXT_GRADES = {
+    "grades": [
+        {"Id": 701, "Name": "Lab Room", "MaxPoints": None, "GradeType": "Text"},
+        {"Id": 702, "Name": "Lab Section", "MaxPoints": None, "GradeType": "Text"},
+        {"Id": 703, "Name": "Lab Bench Number", "MaxPoints": None, "GradeType": "Text"},
+        {"Id": 704, "Name": "Test 1 Room", "MaxPoints": None, "GradeType": "Text"},
+        {"Id": 705, "Name": "Lab 1", "MaxPoints": 10, "GradeType": "Numeric"},
+    ],
+    "values": [
+        {"GradeObjectIdentifier": "701", "GradeObjectName": "Lab Room", "GradeObjectTypeName": "Text", "DisplayedGrade": "ABB 102"},
+        {"GradeObjectIdentifier": "702", "GradeObjectName": "Lab Section", "GradeObjectTypeName": "Text", "DisplayedGrade": "L07"},
+        {"GradeObjectIdentifier": "703", "GradeObjectName": "Lab Bench Number", "GradeObjectTypeName": "Text", "DisplayedGrade": "14"},
+    ],
+}
+PY_CM_ASSIGNMENTS = {
+    "data": [
+        {"id": "a1", "type": "assignments", "attributes": {"due": "2026-10-09T03:59:00Z", "submitted-at": "2026-10-08T22:00:00Z", "marks-sent-at": "2026-10-12T15:00:00Z", "normalized-points": 0.79},
+         "relationships": {"exam-master": {"data": {"id": "em1", "type": "exam-masters"}}}},
+        {"id": "a2", "type": "assignments", "attributes": {"due": "2026-10-16T03:59:00Z", "submitted-at": "2026-10-15T22:00:00Z", "marks-sent-at": None, "normalized-points": None},
+         "relationships": {"exam-master": {"data": {"id": "em2", "type": "exam-masters"}}}},
+        {"id": "a3", "type": "assignments", "attributes": {"due": "2026-10-23T03:59:00Z", "submitted-at": None, "marks-sent-at": None, "normalized-points": None},
+         "relationships": {"exam-master": {"data": {"id": "em3", "type": "exam-masters"}}}},
+    ],
+    "included": [
+        {"id": "em1", "type": "exam-masters", "attributes": {"title": "Assignment 3", "total-points": 24}},
+        {"id": "em2", "type": "exam-masters", "attributes": {"title": "Assignment 4", "total-points": 30}},
+        {"id": "em3", "type": "exam-masters", "attributes": {"title": "Assignment 5", "total-points": 30}},
+    ],
+}
+PY_CM_RESULTS = {
+    "a1": {"data": {"id": "a1", "type": "results", "attributes": {"marked": True, "total": 20, "total-after-penalty": 19}},
+           "included": [{"id": "em1", "type": "exam-masters", "attributes": {"title": "Assignment 3", "total-points": 24}}]},
+}
+
+
+def py_avenue():
+    """avenue_items() of a JSON copy of PY_AVENUE, as avenueItems(JSON.parse(JSON.stringify(AVENUE)))."""
+    from sources import parse
+
+    return parse.avenue_items(json.loads(json.dumps(PY_AVENUE)))
+
+
+def py_by_sid(items):
+    return {i["source_id"]: i for i in items}
+
+
+def py_cm(total, points=None):
+    """One Crowdmark assignment with marks sent; points None leaves total-points absent."""
+    from sources import parse
+
+    master = {"title": "A1"} if points is None else {"title": "A1", "total-points": points}
+    return parse.crowdmark_items(
+        {"data": [{"id": "a1", "attributes": {"marks-sent-at": "2026-10-12T15:00:00Z"}, "relationships": {"exam-master": {"data": {"id": "em1"}}}}],
+         "included": [{"id": "em1", "attributes": master}]},
+        {"a1": {"data": {"attributes": {"total-after-penalty": total}}}})[0]
+
+
+# AC23 — dropbox folders: dropbox:<Id>, title, due, out_of, done from submissions, graded mark
+def test_py_avenue_dropbox():
+    a = py_by_sid(py_avenue()["items"])
+    d11 = a.get("dropbox:11")
+    assert d11, f"no dropbox:11 in {list(a)}"
+    assert [d11["title"], d11["due"], d11["out_of"], d11["done"], d11["mark"]] == ["Assignment 1", "2026-10-01T03:59:00.000Z", 20, True, 18]
+    assert a["dropbox:12"]["done"] is True, "submitted but ungraded folder not done"
+    assert not a["dropbox:13"]["done"], "folder with no submissions is done"
+    assert a["dropbox:13"].get("mark") is None, f"ungraded folder has mark {a['dropbox:13'].get('mark')}"
+
+
+# AC66 + AC65 — gradebook items: grade:<Id>, title = Name, out_of = MaxPoints, a Numeric value gives the mark
+def test_py_avenue_gradebook():
+    a = py_by_sid(py_avenue()["items"])
+    assert "grade:301" in a and "grade:302" in a, f"missing grade:301/302 in {list(a)}"
+    assert [a["grade:301"]["title"], a["grade:301"]["out_of"]] == ["Participation Bonus", 5]
+    assert a["grade:301"].get("mark") is None, "mark without a grade value"
+    assert [a["grade:302"]["title"], a["grade:302"]["mark"], a["grade:302"]["out_of"]] == ["Midterm", 41, 50]
+
+
+# AC67 — a gradebook item with a folder GradeItemId joins the dropbox row; its mark fills only an empty mark
+def test_py_avenue_folder_grade_join():
+    a = py_by_sid(py_avenue()["items"])
+    assert "grade:101" not in a and "grade:102" not in a, "gradebook item emitted beside its dropbox row"
+    assert a["dropbox:11"]["mark"] == 18, "gradebook mark replaced the dropbox feedback mark"
+    assert a["dropbox:12"]["mark"] == 15, "empty dropbox mark not filled from the gradebook"
+
+
+# AC68 — quizzes: quiz:<QuizId>, title = Name, due = DueDate
+def test_py_avenue_quizzes():
+    a = py_by_sid(py_avenue()["items"])
+    assert all(k in a for k in ("quiz:501", "quiz:502", "quiz:504")), f"quiz rows missing in {list(a)}"
+    assert [a["quiz:501"]["title"], a["quiz:501"]["due"]] == ["Quiz 1", "2026-10-05T03:59:00.000Z"]
+    assert [a["quiz:502"]["title"], a["quiz:502"]["due"]] == ["Quiz 2 - Kinetics", "2026-10-12T03:59:00.000Z"]
+
+
+# AC79 + AC81 — quiz to gradebook by GradeItemId, title only when it is null; merged, the mark fills, done follows the mark
+def test_py_avenue_quiz_grade_match():
+    a = py_by_sid(py_avenue()["items"])
+    for sid in ("grade:201", "grade:202", "grade:204"):
+        assert sid not in a, f"{sid} emitted beside its quiz row"
+    assert [a["quiz:501"]["mark"], a["quiz:501"]["out_of"], a["quiz:501"]["done"]] == [8, 10, True], "linked by GradeItemId"
+    assert [a["quiz:502"]["mark"], a["quiz:502"]["out_of"], a["quiz:502"]["done"]] == [9, 10, True], "linked by normalized title"
+    assert not a["quiz:504"]["done"] and a["quiz:504"].get("mark") is None, "quiz 4 links to ungraded 204, not same-titled 206"
+    assert [a.get("grade:206", {}).get("mark")] == [7], "unmatched gradebook item 206 not emitted per AC66"
+
+
+# AC72 + AC75 — a Category grade value makes no item; it is recorded in category_marks (percent)
+def test_py_avenue_category_marks():
+    r = py_avenue()
+    assert not any(re.search("online homework", i["title"], re.I) or "9001" in i["source_id"] for i in r["items"]), "item made for a Category value"
+    assert r["category_marks"] == [{"name": "Online Homework", "value": 90}]
+    assert isinstance(r["category_marks"][0]["value"], int), "90.0 in place of the JSON number 90"
+
+
+# AC52 — Avenue items never carry the gradebook Weight
+def test_py_avenue_no_weight():
+    for i in py_avenue()["items"]:
+        assert "weight" not in i and "Weight" not in i, f"weight on {i['source_id']}"
+
+
+# Bug 1 — term_start: the Avenue Code suffix 2yyT gives the term start (9 Fall Sep 1, 1 Winter Jan 1, 5 Spring May 1)
+def test_py_bug1_term_start():
+    from sources import parse
+
+    assert parse.term_start("MATH_1B03_x_2269") == "2026-09-01"
+    assert parse.term_start("CHEM_1A03_abc_2271") == "2027-01-01"
+    assert parse.term_start("PHYSICS_1C03_y_2265") == "2026-05-01"
+    assert not parse.term_start("Sandbox course"), "term from a code with no term suffix"
+    assert not parse.term_start("SANDBOX_TEST_2263"), "term from suffix digit 3 (only 1, 5, 9 are terms)"
+    assert not parse.term_start("MATH_1B03"), "term from a code with no suffix"
+    assert not parse.term_start("MATH_1B03_x_2269\n"), "JavaScript $ does not match before a final newline"
+
+
+# Bug 1 — avenue_items drops items due before the term start; items without a due are kept
+def test_py_bug1_drop_before_term():
+    from sources import parse
+
+    r = parse.avenue_items(PY_AVENUE_OLD_ROWS)
+    assert sorted(i["source_id"] for i in r["items"]) == ["dropbox:73", "dropbox:74"]
+
+
+# AC85 — a Code with no _YYYT term suffix skips nothing
+def test_py_avenue_no_term_suffix():
+    from sources import parse
+
+    r = parse.avenue_items(PY_AVENUE_SANDBOX)
+    assert [i["source_id"] for i in r["items"]] == ["dropbox:75"]
+
+
+# Bug 3 — any Avenue item with a mark is done (gradebook 1/1 and 0/5)
+def test_py_bug3_marked_done():
+    from sources import parse
+
+    a = py_by_sid(parse.avenue_items(PY_AVENUE_MARKED)["items"])
+    assert a["grade:601"]["done"] is True, "1/1 not done"
+    assert a["grade:602"]["done"] is True, "0/5 (a mark of zero) not done"
+    assert not a["grade:603"]["done"], "unmarked item done"
+
+
+# Bug 7 — Text gradebook items are not items; they come back as course_info [{name, value}]
+def test_py_bug7_course_info():
+    from sources import parse
+
+    r = parse.avenue_items(PY_AVENUE_TEXT_GRADES)
+    assert [i["source_id"] for i in r["items"]] == ["grade:705"]
+    assert r["course_info"] == [
+        {"name": "Lab Room", "value": "ABB 102"}, {"name": "Lab Section", "value": "L07"},
+        {"name": "Lab Bench Number", "value": "14"}, {"name": "Test 1 Room", "value": ""}]
+    assert r["category_marks"] == []
+
+
+# AC24 — Crowdmark: title from exam-master, due, done = submitted-at, mark/out_of from results
+def test_py_crowdmark_items():
+    from sources import parse
+
+    items = parse.crowdmark_items(PY_CM_ASSIGNMENTS, PY_CM_RESULTS)
+    t = py_by_title(items)
+    assert [i["title"] for i in items] == ["Assignment 3", "Assignment 4", "Assignment 5"]
+    a3 = t["Assignment 3"]
+    assert [a3["due"], a3["done"], a3["mark"], a3["out_of"]] == ["2026-10-09T03:59:00Z", True, 19, 24]
+    assert t["Assignment 4"]["done"] is True
+    assert t["Assignment 4"].get("mark") is None, "mark without marks-sent-at"
+    assert not t["Assignment 5"]["done"] and t["Assignment 5"].get("mark") is None
+    assert len({i["source_id"] for i in items}) == 3, "source_id not unique"
+
+
+# Live bug — Crowdmark sends totals as strings: mark/out_of become numbers; blank or junk become None
+def test_py_crowdmark_string_totals():
+    assert [py_cm("19.5", "24")["mark"], py_cm("19.5", "24")["out_of"]] == [19.5, 24]
+    assert isinstance(py_cm("19.5", "24")["out_of"], int), "24.0 in place of the JSON number 24"
+    assert [py_cm("", "abc")["mark"], py_cm("", "abc")["out_of"]] == [None, None]
+    assert [py_cm(None)["mark"], py_cm(None)["out_of"]] == [None, None], "missing is not 0"
+
+
+# AC24, AC29, AC57, spec 0001 AC76 — the Python port gives the same JSON as parse.js in node, key presence included
+PY_NODE_RUNNER = r"""
+const P = require('./extension/parse.js');
+let input = '';
+process.stdin.on('data', (d) => { input += d; });
+process.stdin.on('end', () => {
+  const out = JSON.parse(input).map(([fn, args]) => P[fn](...args));
+  process.stdout.write(JSON.stringify(out));
+});
+"""
+
+
+def test_py_parse_matches_node():
+    from sources import parse
+
+    node = shutil.which("node")
+    assert node, "node not found on PATH (needed for the differential check against parse.js)"
+    # Edge cases for key presence and JavaScript value rules, in addition to the fixtures of the tests above.
+    avenue_edges = {
+        "code": "CHEM_1A03_abc_2271",
+        "folders": [
+            {"Id": 91, "DueDate": "2027-01-01", "Assessment": None},  # no Name; a date with no time is UTC
+            {"Id": 92, "Name": "Offset", "DueDate": "2027-01-02T00:30:00+05:00", "GradeItemId": 801},
+            {"Id": 93, "Name": "Local", "DueDate": "2027-01-01T00:00:00", "Assessment": {}},
+            {"Id": 94, "Name": "Bad date", "DueDate": "not a date", "GradeItemId": None},
+            {"Id": "95", "Name": "Text id", "DueDate": "", "GradeItemId": 802},
+        ],
+        "subs": {"91": None, "92": [{"Submissions": None, "Feedback": {"IsGraded": True}}], "95": [{"Submissions": "x"}]},
+        "quizzes": [{"QuizId": 96, "Name": "Quiz_5!", "DueDate": "2026-12-31T23:59:59.999Z"},
+                    {"QuizId": 97, "Name": "Quiz 6", "GradeItemId": "803"}],
+        "grades": [{"Id": 801, "Name": "Offset"}, {"Id": 802, "Name": "Text id", "MaxPoints": 3, "GradeType": None},
+                   {"Id": "803", "Name": "Quiz 6", "MaxPoints": 4}, {"Id": 804, "Name": "Quiz 5", "GradeType": "Numeric"},
+                   {"Id": 806, "MaxPoints": 2},  # no Name; after 804, so the title search of quiz 96 stops before it
+                   {"Id": 805, "Name": "Pass/Fail", "GradeType": "PassFail"}],
+        "values": [{"GradeObjectIdentifier": 801, "PointsDenominator": 8},
+                   {"GradeObjectIdentifier": "802", "PointsNumerator": None, "PointsDenominator": 3},
+                   {"GradeObjectIdentifier": "804", "PointsNumerator": 2.5, "PointsDenominator": 5},
+                   {"GradeObjectIdentifier": "805", "DisplayedGrade": 0},
+                   {"GradeObjectTypeName": "Category", "GradeObjectName": "Labs", "PointsNumerator": 1, "PointsDenominator": 3},
+                   {"GradeObjectTypeName": "Category", "GradeObjectName": "Empty", "PointsDenominator": 0},
+                   {"GradeObjectTypeName": "Category", "PointsDenominator": 4}],
+    }
+    crowdmark_edges = {
+        "data": [
+            {"id": "b1", "attributes": {"marks-sent-at": "x", "submitted-at": ""}, "relationships": {"exam-master": {"data": {"id": "em9"}}}},
+            {"id": "b2", "attributes": {"marks-sent-at": "x", "due": None}, "relationships": {}},
+            {"id": "b3"},
+            {"id": 4, "attributes": {"marks-sent-at": "x"}, "relationships": {"exam-master": {"data": {"id": 9}}}},
+        ],
+        "included": [{"id": "em9", "attributes": {"title": "T9", "total-points": " 0x1A "}}, {"id": 9}],
+    }
+    cm_edge_results = {"b1": {"data": {"attributes": {"total-after-penalty": "1e1"}}}, "b2": {"data": {}},
+                       "4": {"data": {"attributes": {"total-after-penalty": "Infinity"}}}}
+    cases = [
+        ["childsmathItems", [PY_ADMIN_LINES, PY_COURSE]],
+        ["childsmathItems", [PY_ADMIN_LINES]],
+        ["childsmathItems", [["Your Courses:", "Math 1A03/1ZA3 F26", "Math 1B03 F26", "Math 1B03 F26",
+                              "Assignment #1", "(Due date: 11:59pm on Tuesday September 22)", "0/8",
+                              "Assignment #2", "(Due date: 11:59pm on Tuesday October 6)", "2/8"]]],
+        ["childsmathItems", [["Assignment #1", "0/8", "Assignment #1", "1/8"]]],
+        ["parseMarks", [PY_MARKS_LINES]],
+        ["applyMarks", [parse.childsmath_items(PY_ADMIN_LINES, PY_COURSE), parse.parse_marks(PY_MARKS_LINES)]],
+        ["applyMarks", [[], parse.parse_marks(PY_MARKS_LINES)]],
+        ["childsmathLabel", [PY_ADMIN_LINES]],
+        ["childsmathLoggedOut", [PY_CM_LOGIN_PAGE]],
+        ["childsmathLoggedOut", [PY_CM_ADMIN_PAGE]],
+        ["dueDate", ["11:59pm on Tuesday October 20", "F26"]],
+        ["dueDate", ["11:59pm on Tuesday March 2", "Math 1B03 W27"]],
+        ["dueDate", ["sometime", "F26"]],
+        ["ssCategories", [[["Component", "Scheme A", "Scheme B"], ["Term Test 1", "10%", "15%"],
+                           ["Final Exam", "40-55%**", "45%"], ["Notes", "see the policy below"],
+                           ["Labs", "1.5 %", "see notes"], ["Bonus", "0-5%**"]]]],
+        ["ssCode", ["https://mcmaster.simplesyllabusca.com/en-US/sso-redirect?doc_url=%2Fdoc%2Fq9w8e7"]],
+        ["ssCode", ["https://mcmaster.simplesyllabusca.com/en-US/doc/l42gfm2l4/Fall-2026-MATH-1B03"]],
+        ["ssCode", ["/d2l/common/dialogs/quickLink/quickLink.d2l?ou=1&type=lti"]],
+        ["ssDocCodes", [["https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1A03",
+                         "https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1A03#grading",
+                         "mailto:someone@mcmaster.ca", "not a url"]]],
+        ["toolLaunchPath", ["launch('/d2l/le/lti/123/toolLaunch/45/678?resourceCode=MCM-SS-1&amp;ou=123');"]],
+        ["toolLaunchPath", ["<p>no launch here</p>"]],
+        *[["termStart", [c]] for c in ("MATH_1B03_x_2269", "CHEM_1A03_abc_2271", "PHYSICS_1C03_y_2265",
+                                       "Sandbox course", "SANDBOX_TEST_2263", "MATH_1B03", None, "")],
+        ["avenueItems", [PY_AVENUE]],
+        ["avenueItems", [PY_AVENUE_OLD_ROWS]],
+        ["avenueItems", [PY_AVENUE_SANDBOX]],
+        ["avenueItems", [PY_AVENUE_MARKED]],
+        ["avenueItems", [PY_AVENUE_TEXT_GRADES]],
+        ["avenueItems", [avenue_edges]],
+        ["avenueItems", [{}]],
+        ["crowdmarkItems", [PY_CM_ASSIGNMENTS, PY_CM_RESULTS]],
+        ["crowdmarkItems", [PY_CM_ASSIGNMENTS]],
+        ["crowdmarkItems", [crowdmark_edges, cm_edge_results]],
+        ["crowdmarkItems", [{}]],
+    ]
+    funcs = {"childsmathItems": parse.childsmath_items, "parseMarks": parse.parse_marks, "applyMarks": parse.apply_marks,
+             "childsmathLabel": parse.childsmath_label, "childsmathLoggedOut": parse.childsmath_logged_out,
+             "dueDate": parse.due_date, "ssCategories": parse.ss_categories, "ssCode": parse.ss_code,
+             "ssDocCodes": parse.ss_doc_codes, "toolLaunchPath": parse.tool_launch_path, "termStart": parse.term_start,
+             "avenueItems": parse.avenue_items, "crowdmarkItems": parse.crowdmark_items}
+    wire = json.dumps(cases)
+    r = subprocess.run([node, "-e", PY_NODE_RUNNER], cwd=ROOT, input=wire, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr.strip()[-2000:]
+    js = json.loads(r.stdout)
+    assert len(js) == len(cases), (len(js), len(cases))
+    for (fn, args), want in zip(json.loads(wire), js):
+        got = funcs[fn](*args)  # the same JSON input as node got: int keys of subs are text
+        if fn == "avenueItems":
+            want = {"items": want["items"], "category_marks": want["categoryMarks"], "course_info": want["courseInfo"]}
+        # The JSON text with sorted keys: a None in place of an absent key, or 90.0 in place of 90, is a difference.
+        assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True), \
+            f"{fn}{json.dumps(args)[:200]}\n  python: {json.dumps(got, sort_keys=True)}\n  node:   {json.dumps(want, sort_keys=True)}"
+
+
 
 if __name__ == "__main__":
     failed = 0
