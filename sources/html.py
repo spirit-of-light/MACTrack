@@ -175,3 +175,40 @@ def first_form(html, base):
     if p.form is not None:
         p.form["action"] = urljoin(base, (p.form["action"] or "").strip())
     return p.form
+
+
+class _Forms(HTMLParser):
+    """Each <form> with its input, select, textarea and button fields. As in the DOM, a <form> start
+    tag in an open form does not start a new form, and a field outside a form is not in a form."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms, self.inside = [], False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form" and not self.inside:
+            self.forms.append({"action": a.get("action"), "method": (a.get("method") or "get").lower(), "inputs": []})
+            self.inside = True
+        elif self.inside and tag in ("input", "select", "textarea", "button"):
+            kind = (a.get("type") or ("text" if tag == "input" else "submit" if tag == "button" else tag)).lower()
+            self.forms[-1]["inputs"].append((a.get("name"), a.get("value") or "", kind))
+
+    handle_startendtag = handle_starttag
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.inside = False
+
+
+def forms(html, base):
+    """HTML -> each <form> as {action, method, inputs: [(name or None, value, type)]}.
+
+    The type of an input with no type attribute is "text"; of a <button>, "submit"; of a <select> or a
+    <textarea>, its tag name. The action is resolved against the page URL."""
+    p = _Forms()
+    p.feed(html)
+    p.close()
+    for form in p.forms:
+        form["action"] = urljoin(base, (form["action"] or "").strip())
+    return p.forms

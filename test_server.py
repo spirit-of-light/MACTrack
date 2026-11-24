@@ -4332,6 +4332,310 @@ def test_fetch_avenue_syllabus_login_flag():
     assert out["syllabus_login"] is False and out["items"] == items, out
     assert text == f"outline for {AV_C1}: login needed: {CLL}{pdf['Url']}", text
 
+# ---- Spec MCT-001 Step 8: the SSO replay ------------------------------------------------------------
+# Each chain is synthetic. Its form is the Avenue chain of the probe (exploration, "Probe result (Q1)").
+
+MS = "https://login.microsoftonline.com"
+SAML2 = MS + "/tenant-id/saml2?SAMLRequest=fake-saml-request&RelayState=fake-relay-q"
+ACS = "https://avenue.mcmaster.ca/sp/module.php/saml/sp/saml2-acs.php/default-sp"
+SSOLOGIN = CLL + "/d2l/lp/auth/login/ssologin.d2l?guid=fake-guid&target=%2Fd2l%2Fhome"
+CHM_CODE = CHM + "/macid_login.php?code=fake-oauth-code&session_state=fake-session-state"
+
+
+def ms_jar():
+    """The Microsoft cookies of the browser, and an expired Avenue session."""
+    return [site_cookie(".login.microsoftonline.com", "ESTSAUTHPERSISTENT", "fake-ests-persistent"),
+            site_cookie("login.microsoftonline.com", "buid", "fake-buid"),
+            site_cookie("avenue.cllmcmaster.ca", "d2lSessionVal", "fake-expired-d2l")]
+
+
+def saml_page(action=ACS, extra="", forms=1, method="POST"):
+    """The Entra page with one auto-submit form, as the probe saw it."""
+    form = (f'<form method="{method}" name="hiddenform" action="{action}">'
+            '<input type="hidden" name="SAMLResponse" value="fake-saml-response">'
+            f'<input type="hidden" name="RelayState" value="fake-relay">{extra}'
+            '<noscript><p>Script is disabled. Click Submit to continue.</p><input type="submit" value="Submit"></noscript>'
+            '</form>')
+    return web_reply(200, ctype="text/html; charset=utf-8",
+                     body=f"<html><head><title>Working...</title></head><body>{form * forms}"
+                          "<script>window.setTimeout('document.forms[0].submit()', 0);</script></body></html>")
+
+
+def avenue_sso_web(saml=None):
+    """The Avenue chain of the probe: login.php -> Entra /saml2 (form) -> POST to the ACS -> login.php
+    -> ssologin.d2l -> /d2l/home. login.php sends to ssologin.d2l only with the SimpleSAML cookie."""
+    def login_php(req):
+        if "SimpleSAMLAuthToken=fake-ssaml-token" in req.headers.get("Cookie", ""):
+            return web_reply(302, location=SSOLOGIN)
+        return web_reply(302, location=SAML2)
+
+    return FakeWeb({
+        ("GET", "https://avenue.mcmaster.ca/login.php?target=%2Fd2l%2Fhome"): login_php,
+        ("GET", SAML2): saml or saml_page(),
+        ("POST", ACS): web_reply(303, location="/login.php?target=%2Fd2l%2Fhome",
+                                 cookies=["SimpleSAMLAuthToken=fake-ssaml-token; Path=/; Secure; HttpOnly"]),
+        ("GET", SSOLOGIN): web_reply(302, location="/d2l/home",
+                                     cookies=["d2lSessionVal=fake-new-d2l; Path=/; Secure; HttpOnly"]),
+        ("GET", CLL + "/d2l/home"): web_reply(200, ctype="text/html",
+                                              body="<html><head><title>Unsupported Browser</title></head></html>"),
+    })
+
+
+def sso_run(web, source):
+    """Do the replay of source with ms_jar(). Give (Response or ReplayStopped, client, log text)."""
+    import logging
+
+    from sources import sso
+    from sources.client import Client, LoginNeeded
+
+    client = Client(cookies=ms_jar(), transport=web, clock=lambda: QB_UPDATED)
+    level = sso.log.level
+    sso.log.setLevel(logging.INFO)  # the success record has level INFO
+    try:
+        with capture_log() as log:
+            try:
+                out = sso.replay(client, source)
+            except LoginNeeded as e:
+                assert isinstance(e, sso.ReplayStopped), type(e)
+                out = e
+    finally:
+        sso.log.setLevel(level)
+    return out, client, log.text()
+
+
+def assert_no_secret(*texts):
+    """No fake- value, no query string and no form field value in an error or a log text (AC12, AC13, R6)."""
+    for text in texts:
+        assert "fake-" not in text and "?" not in text and "code=" not in text, text
+
+
+def assert_stopped(out, web, source, url, why):
+    from sources.sso import ReplayStopped
+
+    assert isinstance(out, ReplayStopped), out
+    assert str(out) == f"login needed: SSO replay for {source} stopped at {url}: {why}", str(out)
+    assert not any(r.method == "POST" for r in web.requests), [(r.method, r.url) for r in web.requests]
+
+
+# The start URLs are the login entry URLs of SITES in extension/parse.js (spec 0002 AC22, AC23)
+def test_sso_start_urls():
+    from sources import sso
+
+    src = (EXT / "parse.js").read_text()
+    logins = re.findall(r"login: '([^']+)'", src)
+    assert logins == [sso.AVENUE_START, sso.CHILDSMATH_START], logins
+    assert sso.AVENUE_START == "https://avenue.mcmaster.ca/login.php?target=%2Fd2l%2Fhome"
+    assert sso.MAX_HOPS == 20
+
+
+# AC35, AC37 — the six requests of the probe chain; ESTSAUTHPERSISTENT goes only to
+# login.microsoftonline.com; the SAMLResponse form is sent with POST to the Avenue ACS; success at /d2l/home
+def test_sso_avenue_chain():
+    from urllib.parse import parse_qsl
+
+    web = avenue_sso_web()
+    r, client, log = sso_run(web, "avenue")
+    assert (r.status, r.url) == (200, CLL + "/d2l/home"), r
+    assert [(q.method, q.url) for q in web.requests] == [
+        ("GET", "https://avenue.mcmaster.ca/login.php?target=%2Fd2l%2Fhome"), ("GET", SAML2), ("POST", ACS),
+        ("GET", "https://avenue.mcmaster.ca/login.php?target=%2Fd2l%2Fhome"), ("GET", SSOLOGIN),
+        ("GET", CLL + "/d2l/home")], web.urls()
+    for q in web.requests:
+        sent = q.headers.get("Cookie", "")
+        assert ("ESTSAUTHPERSISTENT=fake-ests-persistent" in sent) == q.url.startswith(MS + "/"), (q.url, sent)
+    post = web.requests[2]
+    assert parse_qsl(post.body.decode()) == [("SAMLResponse", "fake-saml-response"), ("RelayState", "fake-relay")]
+    assert post.headers["Content-Type"] == "application/x-www-form-urlencoded"
+    assert {(c.name, c.value) for c in client.received} == {
+        ("SimpleSAMLAuthToken", "fake-ssaml-token"), ("d2lSessionVal", "fake-new-d2l")}, client.received
+    assert "d2lSessionVal=fake-new-d2l" in client.cookie_header(CLL + "/d2l/api/lp/1.0/users/whoami")
+    # Five hops: four redirects and one form submission (AC39 counts these).
+    assert log == f"SSO replay for avenue reached {CLL}/d2l/home after 5 hops", log
+    assert_no_secret(log)
+    # A /d2l/home with a 200 answer is the success page; the same URL with a 500 answer is not.
+    web = avenue_sso_web()
+    web.routes[("GET", CLL + "/d2l/home")] = web_reply(500, ctype="text/html", body="<p>error</p>")
+    out, _, log = sso_run(web, "avenue")
+    assert str(out) == f"login needed: SSO replay for avenue stopped at {CLL}/d2l/home: status 500", str(out)
+    assert_no_secret(str(out), log)
+
+
+# AC36 — the childsmath chain: the authorize URL, a redirect with an OAuth code, success at main_intro.php.
+# The code never goes to a log or an error text (risk R6).
+def test_sso_childsmath_chain():
+    from sources import sso
+
+    web = FakeWeb({
+        ("GET", sso.CHILDSMATH_START): web_reply(302, location=CHM_CODE),
+        ("GET", CHM_CODE): web_reply(302, location="main_intro.php", cookies=["PHPSESSID=fake-php; Path=/; Secure"]),
+        ("GET", CHM + "/main_intro.php"): web_reply(200, ctype="text/html", body="<p>Welcome</p>"),
+    })
+    r, client, log = sso_run(web, "childsmath")
+    assert (r.status, r.url) == (200, CHM + "/main_intro.php"), r
+    assert web.urls() == [sso.CHILDSMATH_START, CHM_CODE, CHM + "/main_intro.php"], web.urls()
+    assert [q.method for q in web.requests] == ["GET"] * 3
+    sent = [q.headers.get("Cookie", "") for q in web.requests]
+    assert "ESTSAUTHPERSISTENT=fake-ests-persistent" in sent[0], sent
+    assert not any("ESTSAUTH" in s for s in sent[1:]), sent
+    assert "PHPSESSID=fake-php" in sent[2], sent
+    assert [(c.name, c.value) for c in client.received] == [("PHPSESSID", "fake-php")]
+    assert log == f"SSO replay for childsmath reached {CHM}/main_intro.php after 2 hops", log
+    assert_no_secret(log)
+    # The code page answers with the childsmath login page: the replay stops, and the error text and
+    # the log have the URL with no code.
+    web.routes[("GET", CHM_CODE)] = html_page(PY_CM_LOGIN_PAGE)
+    out, _, log = sso_run(web, "childsmath")
+    assert_stopped(out, web, "childsmath", CHM + "/macid_login.php", "no redirect and no form")
+    assert out.url == CHM + "/macid_login.php"
+    assert_no_secret(str(out), repr(out), log)
+
+
+# AC38, risk R8 — a SAMLResponse form whose action host is not the form host of the source is not
+# submitted; the replay stops with login needed
+def test_sso_form_off_list():
+    from sources import sso
+
+    for action, shown in (("https://evil.example/acs?x=fake-x", "https://evil.example/acs"),
+                          ("https://evil.avenue.mcmaster.ca/acs", "https://evil.avenue.mcmaster.ca/acs"),
+                          ("https://avenue.mcmaster.ca@evil.example/acs", "https://evil.example/acs"),
+                          ("http://avenue.mcmaster.ca/acs", "http://avenue.mcmaster.ca/acs"),
+                          ("https://avenue.mcmaster.ca:8443/acs", "https://avenue.mcmaster.ca:8443/acs"),
+                          # Allowed hosts of the client, but not the ACS host of Avenue (R8).
+                          ("https://app.crowdmark.com/acs", "https://app.crowdmark.com/acs"),
+                          ("https://www.childsmath.ca/acs", "https://www.childsmath.ca/acs"),
+                          ("https://login.microsoftonline.com/acs", "https://login.microsoftonline.com/acs")):
+        web = avenue_sso_web(saml=saml_page(action=action))
+        out, _, log = sso_run(web, "avenue")
+        assert_stopped(out, web, "avenue", MS + "/tenant-id/saml2", f"the form posts to {shown}, refused")
+        assert web.urls() == ["https://avenue.mcmaster.ca/login.php?target=%2Fd2l%2Fhome", SAML2], (action, web.urls())
+        assert_no_secret(str(out), log)
+    # A childsmath replay does not send a SAMLResponse to the Avenue ACS.
+    web = FakeWeb({("GET", sso.CHILDSMATH_START): saml_page()})
+    out, _, _ = sso_run(web, "childsmath")
+    assert_stopped(out, web, "childsmath", MS + "/44376307-b429-42ad-8c25-28cd496f4772/oauth2/v2.0/authorize",
+                   f"the form posts to {ACS}, refused")
+    # Not the auto-submit form of AC37: two forms, method GET.
+    for page, why in ((saml_page(forms=2), "2 forms on the page"),
+                      (saml_page(method="get"), "the form is not an auto-submit form")):
+        web = avenue_sso_web(saml=page)
+        out, _, _ = sso_run(web, "avenue")
+        assert_stopped(out, web, "avenue", MS + "/tenant-id/saml2", why)
+
+
+# AC22, risk R12 — a redirect to a host that is not allowed (for example cap.mcmaster.ca, or http)
+# gets no request; the replay stops with login needed
+def test_sso_redirect_off_list():
+    from sources import sso
+
+    for location in ("https://cap.mcmaster.ca/idp/login?code=fake-oauth-code", "http://www.childsmath.ca/x?code=fake-c",
+                     "https://evil.example/"):
+        web = FakeWeb({("GET", sso.CHILDSMATH_START): web_reply(302, location=location)})
+        out, _, log = sso_run(web, "childsmath")
+        assert_stopped(out, web, "childsmath", location.partition("?")[0],
+                       "the URL is not https or its host is not allowed")
+        assert web.urls() == [sso.CHILDSMATH_START], web.urls()
+        assert_no_secret(str(out), log)
+    # A 307 after the form would send the SAMLResponse again: only to the form host of the source (R8).
+    web = avenue_sso_web()
+    web.routes[("POST", ACS)] = web_reply(307, location="https://app.crowdmark.com/x")
+    out, _, _ = sso_run(web, "avenue")
+    assert str(out) == ("login needed: SSO replay for avenue stopped at " + ACS +
+                        ": the form goes again to https://app.crowdmark.com/x, refused"), str(out)
+    assert [q.method for q in web.requests].count("POST") == 1, web.urls()
+    assert web.urls()[-1] == ACS
+
+
+# AC39 — at most 20 hops, redirects and form submissions together: success at hop 20 is allowed;
+# with no success, hop 21 is not requested
+def test_sso_hop_limit():
+    from sources import sso
+
+    hop = "https://avenue.mcmaster.ca/hop/{}".format
+
+    def chain(success_at):
+        """Request k of the replay is hop k. Hop 5 is a form submission: hop 4 gives the SAMLResponse form."""
+        routes = {("GET", sso.AVENUE_START): web_reply(302, location=hop(1))}
+        for k in range(1, 30):
+            target = CLL + "/d2l/home" if k + 1 == success_at else hop(k + 1)
+            if k == 4:
+                routes[("GET", hop(k))] = saml_page(action=target)
+            else:
+                routes[("GET" if k != 5 else "POST", hop(k))] = web_reply(303 if k == 5 else 302, location=target)
+        routes[("GET", CLL + "/d2l/home")] = web_reply(200, body="home")
+        return FakeWeb(routes)
+
+    web = chain(success_at=20)
+    r, _, log = sso_run(web, "avenue")
+    assert r.url == CLL + "/d2l/home" and len(web.requests) == 21, web.urls()
+    assert [q.method for q in web.requests].count("POST") == 1
+    assert log == f"SSO replay for avenue reached {CLL}/d2l/home after 20 hops", log
+    web = chain(success_at=None)
+    out, _, log = sso_run(web, "avenue")
+    assert web.urls() == [sso.AVENUE_START] + [hop(k) for k in range(1, 21)], web.urls()
+    assert hop(21) not in web.urls()
+    assert str(out) == f"login needed: SSO replay for avenue stopped at {hop(20)}: more than 20 hops", str(out)
+    assert log == str(out)
+    web = chain(success_at=21)
+    out, _, _ = sso_run(web, "avenue")
+    assert CLL + "/d2l/home" not in web.urls() and len(web.requests) == 21, web.urls()
+
+
+# AC40 — a password, MFA, account picker or "Stay signed in?" page is not submitted; the replay
+# stops with login needed, and the transport records no POST
+def test_sso_interactive_pages():
+    from sources import sso
+
+    def page(body):
+        return web_reply(200, ctype="text/html; charset=utf-8", body=f"<html><body>{body}</body></html>")
+
+    pages = {
+        "password": (page('<form method="post" action="/tenant-id/login"><input type="email" name="login" value="">'
+                          '<input type="password" name="passwd"><input type="hidden" name="ctx" value="fake-ctx">'
+                          '<input type="hidden" name="flowToken" value="fake-flow"><input type="submit" value="Sign in">'
+                          '</form>'), "the form has no SAMLResponse field"),
+        "mfa": (page('<div>Enter code</div><form method="post" action="/common/SAS/ProcessAuth">'
+                     '<input type="tel" name="otc"><input type="hidden" name="flowToken" value="fake-flow">'
+                     '<input type="submit" value="Verify"></form>'), "the form has no SAMLResponse field"),
+        "picker": (page('<div>Pick an account</div><div data-test-id="fake-user">Use another account</div>'),
+                   "no redirect and no form"),
+        "stay signed in": (page('<div>Stay signed in?</div><form method="post" action="/kmsi">'
+                                '<input type="hidden" name="LoginOptions" value="1"><input type="hidden" name="ctx" '
+                                'value="fake-ctx"><input type="submit" value="Yes"><input type="button" value="No">'
+                                '</form>'), "the form has no SAMLResponse field"),
+        # A SAMLResponse form that asks the user for a field is not an auto-submit form.
+        "saml with a field": (saml_page(extra='<input type="password" name="passwd">'),
+                              "the form is not an auto-submit form"),
+        "no location": (web_reply(302), "status 302"),
+        "401": (web_reply(401, ctype="text/html", body="<p>no</p>"), "status 401"),
+    }
+    for name, (reply, why) in pages.items():
+        web = avenue_sso_web(saml=reply)
+        out, _, log = sso_run(web, "avenue")
+        assert_stopped(out, web, "avenue", MS + "/tenant-id/saml2", why)
+        assert web.urls() == ["https://avenue.mcmaster.ca/login.php?target=%2Fd2l%2Fhome", SAML2], (name, web.urls())
+        assert_no_secret(str(out), log)
+        web = FakeWeb({("GET", sso.CHILDSMATH_START): reply})
+        out, _, _ = sso_run(web, "childsmath")
+        assert_stopped(out, web, "childsmath", MS + "/44376307-b429-42ad-8c25-28cd496f4772/oauth2/v2.0/authorize", why)
+        assert len(web.requests) == 1, (name, web.urls())
+
+
+def test_html_forms():
+    from sources import html
+
+    url = "https://login.microsoftonline.com/t/saml2"
+    # As in the DOM, a nested <form> start tag is ignored, and the first </form> ends the open form.
+    page = """<input name="outside"><form method="POST" action="/a"><input type="HIDDEN" name="x" value="1">
+      <form action="/nested"><input name="y"><select name="s"></select><textarea name="t"></textarea>
+      <button>Go</button><input type="submit"></form><input name="after"><form action="https://avenue.mcmaster.ca/b"></form>"""
+    assert html.forms(page, url) == [
+        {"action": "https://login.microsoftonline.com/a", "method": "post",
+         "inputs": [("x", "1", "hidden"), ("y", "", "text"), ("s", "", "select"), ("t", "", "textarea"),
+                    (None, "", "submit"), (None, "", "submit")]},
+        {"action": "https://avenue.mcmaster.ca/b", "method": "get", "inputs": []},
+    ], html.forms(page, url)
+    assert html.forms("<p>none</p>", url) == []
+
 
 if __name__ == "__main__":
     failed = 0
