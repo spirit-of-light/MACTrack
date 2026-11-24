@@ -52,7 +52,7 @@ class Running:
                 shutil.rmtree(self.dir, ignore_errors=True)
                 raise AssertionError(f"server.py exited {self.proc.returncode}: {self.proc.stderr.read().decode()}")
             try:
-                urllib.request.urlopen("http://127.0.0.1:8000/", timeout=1).close()
+                urllib.request.urlopen("http://127.0.0.1:8000/api/status", timeout=1).close()
                 return self
             except Exception:
                 if time.time() > deadline:
@@ -110,11 +110,15 @@ def test_bind_localhost():
 
     assert server.ADDR == ("127.0.0.1", 8000), server.ADDR
     with Running() as s:
-        out = subprocess.run(
-            ["lsof", "-nP", "-a", "-p", str(s.proc.pid), "-iTCP", "-sTCP:LISTEN"],
-            capture_output=True, text=True,
-        ).stdout
-        listens = [line.split()[8] for line in out.splitlines()[1:]]
+        if shutil.which("sockstat"):  # FreeBSD: USER COMMAND PID FD PROTO LOCAL FOREIGN
+            out = subprocess.run(["sockstat", "-46", "-l", "-P", "tcp"], capture_output=True, text=True).stdout
+            listens = [f[5] for f in map(str.split, out.splitlines()[1:]) if len(f) > 5 and f[2] == str(s.proc.pid)]
+        else:  # macOS and Linux
+            out = subprocess.run(
+                ["lsof", "-nP", "-a", "-p", str(s.proc.pid), "-iTCP", "-sTCP:LISTEN"],
+                capture_output=True, text=True,
+            ).stdout
+            listens = [line.split()[8] for line in out.splitlines()[1:]]
         assert listens == ["127.0.0.1:8000"], listens
 
 
