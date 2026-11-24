@@ -2959,6 +2959,341 @@ def test_fixture_values_fake():
         assert cookie_store(Path(d) / "Cookies", [{"host": "app.crowdmark.com", "value": "fake-ok"}]).exists()
 
 
+# AC12 + AC13 — the repr and the str of a Cookie do not contain its value, so a log of a Cookie shows no secret
+def test_cookie_repr_no_value():
+    from sources.session import Cookie
+
+    c = Cookie("avenue.mcmaster.ca", "d2lSessionVal", "fake-secret-value", "/", True, QB_EXPIRES, 1.0)
+    for text in (repr(c), str(c), f"{c}", repr([c]), str({"c": c})):
+        assert "fake-secret-value" not in text, text
+        assert "d2lSessionVal" in text, text
+    # Equality and hash still use the value.
+    other = Cookie("avenue.mcmaster.ca", "d2lSessionVal", "fake-other-value", "/", True, QB_EXPIRES, 1.0)
+    assert c != other and c == Cookie(*(getattr(c, f) for f in ("host", "name", "value", "path", "secure",
+                                                                   "expires", "updated")))
+    assert len({c, other}) == 2
+
+
+# ---- Spec MCT-001 Step 4: the state directory and the session.json store -------------------------
+# Each test sets XDG_STATE_HOME or HOME to a temporary directory. No test uses the real state directory (AC60).
+
+class umask:
+    """Set the process umask, and restore it at the end."""
+
+    def __init__(self, mask):
+        self.mask = mask
+
+    def __enter__(self):
+        import os
+
+        self.saved = os.umask(self.mask)
+        return self
+
+    def __exit__(self, *exc):
+        import os
+
+        os.umask(self.saved)
+
+
+class record_calls:
+    """Wrap os.<name>, and record the arguments of each call. Optional fail(args) raises in place of the call."""
+
+    def __init__(self, name, fail=None):
+        self.name, self.fail, self.calls = name, fail, []
+
+    def __enter__(self):
+        import os
+
+        self.real = getattr(os, self.name)
+
+        def wrapper(*args, **kw):
+            self.calls.append((args, kw))
+            if self.fail:
+                self.fail(args)
+            return self.real(*args, **kw)
+
+        setattr(os, self.name, wrapper)
+        return self
+
+    def __exit__(self, *exc):
+        import os
+
+        setattr(os, self.name, self.real)
+
+
+def mode_of(path):
+    import os
+    import stat
+
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def st_cookie(name, value, received, expires=None, host="avenue.mcmaster.ca", path="/"):
+    from sources.session import Cookie
+
+    assert value.startswith("fake-"), value
+    return Cookie(host, name, value, path, True, expires, received)
+
+
+NOW = 1_795_000_000  # a fixed "now" for the store tests, Unix seconds
+
+
+# AC14 — an absolute XDG_STATE_HOME gives $XDG_STATE_HOME/mactrack as the state directory
+def test_state_dir_xdg():
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as xdg, tempfile.TemporaryDirectory() as home:
+        with env(XDG_STATE_HOME=xdg, HOME=home):
+            got = store.state_dir()
+            assert Path(got) == Path(xdg) / "mactrack", got
+            assert Path(got).is_dir()
+            assert Path(store.session_path()) == Path(xdg) / "mactrack" / "session.json"
+            assert Path(store.lock_path()) == Path(xdg) / "mactrack" / "sync.lock"
+        assert not (Path(home) / ".local").exists(), "the fallback directory was made"
+        assert not (Path(xdg) / "mactrack" / "session.json").exists(), "session_path() made the file"
+
+
+# AC63 — XDG_STATE_HOME not set, empty or relative: $HOME/.local/state/mactrack; nothing below the relative path
+def test_state_dir_fallback():
+    import os
+
+    from sources import store
+
+    cwd = os.getcwd()
+    for xdg in (None, "", "relative/dir"):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as work:
+            os.chdir(work)
+            try:
+                with env(XDG_STATE_HOME=xdg, HOME=home):
+                    want = Path(home) / ".local" / "state" / "mactrack"
+                    assert Path(store.state_dir()) == want, (xdg, store.state_dir())
+                    assert Path(store.session_path()) == want / "session.json"
+                    assert Path(store.lock_path()) == want / "sync.lock"
+                    assert want.is_dir()
+            finally:
+                os.chdir(cwd)
+            assert os.listdir(work) == [], (xdg, os.listdir(work))
+
+
+# AC64 — an absent state directory and its absent parents are made; the state directory has mode 0700 at creation
+def test_state_dir_created_0700():
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as home:
+        state = Path(home) / ".local" / "state" / "mactrack"
+        assert not (Path(home) / ".local").exists()
+        with env(HOME=home, XDG_STATE_HOME=None), umask(0), record_calls("mkdir") as mkdirs:
+            got = store.state_dir()
+        assert Path(got) == state and state.is_dir()
+        assert mode_of(state) == 0o700, oct(mode_of(state))
+        modes = [(Path(a[0]), a[1] if len(a) > 1 else kw.get("mode")) for a, kw in mkdirs.calls]
+        assert (state, 0o700) in modes, modes
+        assert [p for p, _ in modes] == [Path(home) / ".local", Path(home) / ".local" / "state", state], modes
+    # The same with XDG_STATE_HOME: the absent parents below it are made too.
+    with tempfile.TemporaryDirectory() as d:
+        xdg = Path(d) / "a" / "b"
+        with env(XDG_STATE_HOME=str(xdg)), umask(0o022):
+            got = store.state_dir()
+        assert Path(got) == xdg / "mactrack" and mode_of(got) == 0o700, oct(mode_of(got))
+
+
+# Plan ambiguity 7 — an existing state directory keeps its mode
+def test_state_dir_existing_kept():
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as xdg:
+        state = Path(xdg) / "mactrack"
+        state.mkdir()
+        state.chmod(0o750)
+        with env(XDG_STATE_HOME=xdg), record_calls("chmod") as chmods, record_calls("mkdir") as mkdirs:
+            assert Path(store.state_dir()) == state
+            store.session_path()
+            store.lock_path()
+        assert mode_of(state) == 0o750, oct(mode_of(state))
+        assert chmods.calls == [] and mkdirs.calls == [], (chmods.calls, mkdirs.calls)
+
+
+# AC19 (path part) — session_path() and lock_path() are not below the repository, also with the repository as cwd
+def test_state_paths_outside_repo():
+    import os
+
+    from sources import store
+
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as home:
+        before = set(os.listdir(ROOT))
+        os.chdir(ROOT)
+        try:
+            for xdg in (None, "", "relative/dir", "."):
+                with env(XDG_STATE_HOME=xdg, HOME=home):
+                    for p in (store.session_path(), store.lock_path(), store.state_dir()):
+                        p = Path(p).resolve()
+                        assert ROOT not in p.parents and p != ROOT, (xdg, p)
+                        assert p.is_relative_to(Path(home).resolve()), (xdg, p)
+        finally:
+            os.chdir(cwd)
+        assert set(os.listdir(ROOT)) == before, set(os.listdir(ROOT)) ^ before
+
+
+# AC14 — the first write makes session.json in the state directory, with mode 0600 from creation
+def test_session_file_created_0600():
+    import os
+
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as xdg:
+        with env(XDG_STATE_HOME=xdg), umask(0), record_calls("open") as opens:
+            store.write_session([st_cookie("d2lSessionVal", "fake-a", NOW)], now=NOW)
+        path = Path(xdg) / "mactrack" / "session.json"
+        assert path.is_file() and mode_of(path) == 0o600, oct(mode_of(path))
+        assert os.listdir(path.parent) == ["session.json"], os.listdir(path.parent)
+        temps = [(a, kw) for a, kw in opens.calls if Path(a[0]).name.startswith(".session.json.")]
+        assert len(temps) == 1, opens.calls
+        (args, kw) = temps[0]
+        assert Path(args[0]).parent == path.parent, args
+        mode = args[2] if len(args) > 2 else kw.get("mode")
+        assert mode == 0o600, oct(mode)
+        assert args[1] & os.O_CREAT and args[1] & os.O_EXCL, args[1]
+        assert not any(Path(a[0]) == path for a, _ in opens.calls), "session.json was opened directly"
+
+
+# AC15 — an old session.json with mode 0644 has mode 0600 after a write
+def test_session_file_mode_fixed():
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as xdg:
+        path = Path(xdg) / "mactrack" / "session.json"
+        path.parent.mkdir(mode=0o700)
+        path.write_text('{"version": 1, "cookies": []}')
+        path.chmod(0o644)
+        with env(XDG_STATE_HOME=xdg), umask(0):
+            store.write_session([st_cookie("n", "fake-a", NOW)], now=NOW)
+        assert mode_of(path) == 0o600, oct(mode_of(path))
+        # A path given by the caller: the same rule.
+        other = Path(xdg) / "given.json"
+        other.write_text("{}")
+        other.chmod(0o666)
+        store.write_session([st_cookie("n", "fake-a", NOW)], path=str(other), now=NOW)
+        assert mode_of(other) == 0o600, oct(mode_of(other))
+
+
+# Risk R4 — a write that fails after mkstemp() leaves no .session.json.* file and keeps the old session.json
+def test_session_file_no_temp_left():
+    import os
+
+    from sources import store
+
+    def fail(args):
+        raise OSError(28, "fake-no space left")
+
+    with tempfile.TemporaryDirectory() as xdg:
+        with env(XDG_STATE_HOME=xdg):
+            store.write_session([st_cookie("n", "fake-old", NOW)], now=NOW)
+            path = Path(store.session_path())
+            old = path.read_bytes()
+            for name in ("write", "fsync", "replace"):
+                with record_calls(name, fail) as calls:
+                    try:
+                        store.write_session([st_cookie("n", "fake-new", NOW + 1)], now=NOW)
+                    except OSError as e:
+                        assert "fake-new" not in str(e), e
+                    else:
+                        raise AssertionError(f"no error when os.{name} fails")
+                assert calls.calls, f"os.{name} was not called"
+                assert os.listdir(path.parent) == ["session.json"], (name, os.listdir(path.parent))
+                assert path.read_bytes() == old, name
+
+            # A KeyboardInterrupt (not an OSError) also deletes the temporary file.
+            def interrupt(args):
+                raise KeyboardInterrupt
+
+            with record_calls("replace", interrupt):
+                try:
+                    store.write_session([st_cookie("n", "fake-new", NOW + 1)], now=NOW)
+                except KeyboardInterrupt:
+                    pass
+                else:
+                    raise AssertionError("no KeyboardInterrupt")
+            assert os.listdir(path.parent) == ["session.json"], os.listdir(path.parent)
+
+
+# AC61 — each cookie in session.json records the time at which the backend received it; a read gives it back
+def test_session_file_received_time():
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as xdg:
+        with env(XDG_STATE_HOME=xdg):
+            a = st_cookie("d2lSessionVal", "fake-a", NOW - 30.5, expires=NOW + 3600)
+            b = st_cookie("ESTSAUTH", "fake-b", NOW - 10, host=".login.microsoftonline.com")
+            store.write_session([a, b], now=NOW)
+            data = json.loads(Path(store.session_path()).read_text())
+            got = {c["name"]: c for c in data["cookies"]}
+            assert got["d2lSessionVal"]["received"] == NOW - 30.5, got
+            assert got["ESTSAUTH"]["received"] == NOW - 10, got
+            assert got["d2lSessionVal"]["expires"] == NOW + 3600 and got["ESTSAUTH"]["expires"] is None, got
+            assert sorted(store.load_session(now=NOW), key=lambda c: c.name) == [b, a]
+            # An absent file reads as no cookies.
+            Path(store.session_path()).unlink()
+            assert store.load_session(now=NOW) == []
+            # update_session keeps the cookies of earlier writes and the received time of each cookie (AC16, AC61).
+            store.update_session([a], now=NOW)
+            store.update_session([b], now=NOW)
+            assert sorted(store.load_session(now=NOW), key=lambda c: c.name) == [b, a]
+
+
+# AC18 — a write removes each expired cookie; a session cookie (no expiry) stays (plan ambiguity 3)
+def test_session_file_drops_expired():
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as xdg:
+        with env(XDG_STATE_HOME=xdg):
+            path = Path(store.session_path())
+            old = st_cookie("old", "fake-old", NOW - 100, expires=NOW + 50)
+            live = st_cookie("live", "fake-live", NOW - 100, expires=NOW + 5000)
+            session = st_cookie("session", "fake-session", NOW - 100)
+            store.write_session([old, live, session], now=NOW)
+            assert {c["name"] for c in json.loads(path.read_text())["cookies"]} == {"old", "live", "session"}
+            # Later, "old" has expired: the next write removes it, also when the caller does not give it.
+            later = NOW + 100
+            store.update_session([st_cookie("new", "fake-new", later)], now=later)
+            names = {c["name"] for c in json.loads(path.read_text())["cookies"]}
+            assert names == {"live", "session", "new"}, names
+            assert "fake-old" not in path.read_text()
+            # A cookie that expires at the write time is expired; a received cookie with a past expiry is not kept.
+            store.write_session([st_cookie("edge", "fake-edge", later, expires=later),
+                                 st_cookie("gone", "fake-gone", later, expires=later - 1), live], now=later)
+            assert {c["name"] for c in json.loads(path.read_text())["cookies"]} == {"live"}
+
+
+# AC17 — the newer of the browser cookie (last_update_utc) and the session.json cookie (received time) wins
+def test_cookie_merge_newer_wins():
+    from sources import store
+    from sources.session import Cookie
+
+    with tempfile.TemporaryDirectory() as xdg, tempfile.TemporaryDirectory() as d:
+        received = st_cookie("d2lSessionVal", "fake-received", QB_UPDATED + 60)
+        other_path = st_cookie("d2lSessionVal", "fake-other-path", QB_UPDATED - 60, path="/d2l")
+        other_host = st_cookie("d2lSessionVal", "fake-other-host", QB_UPDATED - 60, host="avenue.cllmcmaster.ca")
+        with env(XDG_STATE_HOME=xdg):
+            store.write_session([received, other_path, other_host], now=QB_UPDATED)
+            stored = store.load_session(now=QB_UPDATED)
+        for browser_time, want in ((QB_UPDATED, "fake-received"), (QB_UPDATED + 120, "fake-browser")):
+            qb = cookie_store(Path(d) / f"Cookies{browser_time}", [
+                {"host": "avenue.mcmaster.ca", "name": "d2lSessionVal", "value": "fake-browser",
+                 "updated": browser_time}])
+            browser = qb_read(qb)
+            for got in (store.merge(browser, stored), store.merge(stored, browser)):
+                by_key = {(c.host, c.name, c.path): c.value for c in got}
+                assert by_key == {("avenue.mcmaster.ca", "d2lSessionVal", "/"): want,
+                                  ("avenue.mcmaster.ca", "d2lSessionVal", "/d2l"): "fake-other-path",
+                                  ("avenue.cllmcmaster.ca", "d2lSessionVal", "/"): "fake-other-host"}, \
+                    (browser_time, by_key)
+        # The same time: the first group (the browser) wins.
+        same = Cookie("app.crowdmark.com", "n", "fake-first", "/", True, None, 5.0)
+        assert [c.value for c in store.merge([same], [st_cookie("n", "fake-second", 5.0, host="app.crowdmark.com")])] \
+            == ["fake-first"]
+
+
 
 if __name__ == "__main__":
     failed = 0

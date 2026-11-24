@@ -7,7 +7,7 @@ import abc
 import os
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import quote
 
 DEFAULT_STORE = "~/.local/share/qutebrowser/webengine/Cookies"
@@ -22,10 +22,13 @@ CAUSES = ("absent", "unreadable", "locked", "unknown schema")
 
 @dataclass(frozen=True)
 class Cookie:
-    """One cookie. expires and updated are Unix times in seconds; expires is None for a session cookie."""
+    """One cookie. expires and updated are Unix times in seconds; expires is None for a session cookie.
+
+    The repr and the str do not show the value, so a log of a Cookie contains no secret (AC12, AC13).
+    Equality and the hash use the value."""
     host: str
     name: str
-    value: str
+    value: str = field(repr=False)
     path: str
     secure: bool
     expires: int | None
