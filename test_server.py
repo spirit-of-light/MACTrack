@@ -2616,6 +2616,349 @@ def test_py_parse_matches_node():
             f"{fn}{json.dumps(args)[:200]}\n  python: {json.dumps(got, sort_keys=True)}\n  node:   {json.dumps(want, sort_keys=True)}"
 
 
+# ---- Spec MCT-001 Step 3: SessionSource and QutebrowserSource --------------------------------
+# All cookie stores are synthetic, in temporary directories. No test opens the real qutebrowser store (AC60).
+
+CHROMIUM_EPOCH = 11644473600  # seconds from 1601-01-01 to 1970-01-01
+# The Chromium cookies table of the qutebrowser store (meta version 24).
+CHROMIUM_COOKIES = (
+    "CREATE TABLE cookies(creation_utc INTEGER NOT NULL,host_key TEXT NOT NULL,top_frame_site_key TEXT NOT NULL,"
+    "name TEXT NOT NULL,value TEXT NOT NULL,encrypted_value BLOB NOT NULL,path TEXT NOT NULL,"
+    "expires_utc INTEGER NOT NULL,is_secure INTEGER NOT NULL,is_httponly INTEGER NOT NULL,"
+    "last_access_utc INTEGER NOT NULL,has_expires INTEGER NOT NULL,is_persistent INTEGER NOT NULL,"
+    "priority INTEGER NOT NULL,samesite INTEGER NOT NULL,source_scheme INTEGER NOT NULL,"
+    "source_port INTEGER NOT NULL,last_update_utc INTEGER NOT NULL,source_type INTEGER NOT NULL,"
+    "has_cross_site_ancestor INTEGER NOT NULL)"
+)
+QB_EXPIRES = 1_800_000_000  # 2027-01-15, Unix seconds
+QB_UPDATED = 1_790_000_000
+
+
+def chromium_us(unix):
+    return (unix + CHROMIUM_EPOCH) * 1_000_000
+
+
+def cookie_store(path, rows):
+    """Make a synthetic Chromium schema cookie store at path. Each row is a dict with host and value,
+    and optional name, path, secure, expires (Unix seconds, None for a session cookie), updated and encrypted.
+    A value must start with "fake-"; an empty value needs an encrypted value that starts with b"fake-"."""
+    for r in rows:
+        value, encrypted = r["value"], r.get("encrypted", b"")
+        if not (value.startswith("fake-") or (value == "" and encrypted.startswith(b"fake-"))):
+            raise ValueError(f"cookie_store: a fixture value must start with 'fake-': {r.get('name')}")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=delete")
+    db.execute("CREATE TABLE meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+    db.executemany("INSERT INTO meta VALUES (?, ?)", [("version", "24"), ("last_compatible_version", "24")])
+    db.execute(CHROMIUM_COOKIES)
+    for r in rows:
+        expires = r.get("expires", QB_EXPIRES)
+        updated = chromium_us(r.get("updated", QB_UPDATED))
+        db.execute(
+            "INSERT INTO cookies VALUES (?,?,'',?,?,?,?,?,?,1,?,?,?,1,0,2,443,?,0,0)",
+            (updated, r["host"], r.get("name", "fake_name"), r["value"], r.get("encrypted", b""),
+             r.get("path", "/"), chromium_us(expires) if expires else 0, int(r.get("secure", True)),
+             updated, int(bool(expires)), int(bool(expires)), updated),
+        )
+    db.commit()
+    db.close()
+    return path
+
+
+class env:
+    """Set (a str) or remove (None) environment variables, and restore them at the end."""
+
+    def __init__(self, **values):
+        self.values, self.saved = values, {}
+
+    def __enter__(self):
+        import os
+
+        for k, v in self.values.items():
+            self.saved[k] = os.environ.get(k)
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        return self
+
+    def __exit__(self, *exc):
+        import os
+
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+class count_connects:
+    """Record the file URI of each sqlite3.connect call that the sources/session.py reader makes."""
+
+    def __enter__(self):
+        self.real, self.uris = sqlite3.connect, []
+
+        def connect(database, *a, **kw):
+            if str(database).startswith("file:"):
+                self.uris.append(str(database))
+            return self.real(database, *a, **kw)
+
+        sqlite3.connect = connect
+        return self
+
+    def __exit__(self, *exc):
+        sqlite3.connect = self.real
+
+
+def qb_read(path, hosts=None):
+    from sources import HOSTS
+    from sources.session import QutebrowserSource
+
+    return QutebrowserSource(str(path)).cookies(HOSTS if hosts is None else hosts)
+
+
+def qb_error(path):
+    from sources.session import CookieStoreError
+
+    try:
+        qb_read(path)
+    except CookieStoreError as e:
+        return e
+    raise AssertionError(f"no CookieStoreError for {path}")
+
+
+QB_ROWS = [{"host": "avenue.mcmaster.ca", "name": "d2lSessionVal", "value": "fake-avenue"},
+           {"host": "app.crowdmark.com", "name": "cm_session", "value": "fake-crowdmark"}]
+
+
+# AC2 — all cookie access goes through one SessionSource interface; QutebrowserSource implements it
+def test_session_source_interface():
+    from sources import session
+
+    assert issubclass(session.QutebrowserSource, session.SessionSource)
+    for cls in (session.SessionSource, type("NoCookies", (session.SessionSource,), {})):
+        try:
+            cls()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"{cls.__name__} is not abstract: it has no cookies() method")
+
+    class Fixed(session.SessionSource):
+        def cookies(self, hosts):
+            return [c for c in rows if c.host in hosts]
+
+    rows = [session.Cookie("app.crowdmark.com", "n", "fake-a", "/", True, None, 0.0),
+            session.Cookie("evil.example", "n", "fake-b", "/", True, None, 0.0)]
+    assert [c.value for c in Fixed().cookies(["app.crowdmark.com"])] == ["fake-a"]
+    # No other module of the package opens a cookie store.
+    others = [f.name for f in (ROOT / "sources").glob("*.py")
+              if f.name != "session.py" and re.search(r"\bsqlite3\b", f.read_text())]
+    assert not others, f"cookie store access outside sources/session.py: {others}"
+
+
+# AC3 + AC4 — only rows whose host_key is exactly one of the asked hosts; never a suffix or a parent domain
+def test_qb_exact_hosts():
+    from sources import HOSTS
+
+    assert len(HOSTS) == 7 and len(set(HOSTS)) == 7, HOSTS
+    with tempfile.TemporaryDirectory() as d:
+        store = cookie_store(Path(d) / "Cookies", [
+            *({"host": h, "name": "n", "value": f"fake-{h}"} for h in HOSTS),
+            {"host": ".crowdmark.com", "name": "n", "value": "fake-parent"},
+            {"host": "evil.avenue.mcmaster.ca", "name": "n", "value": "fake-sub"},
+            {"host": "notavenue.mcmaster.ca", "name": "n", "value": "fake-prefix"},
+            {"host": "mcmaster.ca", "name": "n", "value": "fake-root"},
+        ])
+        got = qb_read(store)
+        assert sorted(c.host for c in got) == sorted(HOSTS), [c.host for c in got]
+        assert all(c.value == f"fake-{c.host}" for c in got), [(c.host, c.value) for c in got]
+        # AC3: a shorter list gives only its hosts.
+        assert [c.host for c in qb_read(store, ["app.crowdmark.com"])] == ["app.crowdmark.com"]
+        assert [c.host for c in qb_read(store, [".login.microsoftonline.com"])] == [".login.microsoftonline.com"]
+        assert qb_read(store, ["crowdmark.com", "%", "avenue.mcmaster.%"]) == []
+
+
+# AC5 — with MACTRACK_COOKIES not set, the reader uses ~/.local/share/qutebrowser/webengine/Cookies (temporary HOME)
+def test_qb_default_path():
+    from sources import HOSTS
+    from sources.session import QutebrowserSource
+
+    with tempfile.TemporaryDirectory() as home:
+        store = cookie_store(Path(home) / ".local/share/qutebrowser/webengine/Cookies", QB_ROWS)
+        with env(HOME=home, MACTRACK_COOKIES=None), count_connects() as calls:
+            src = QutebrowserSource()
+            assert Path(src.path()) == store, src.path()
+            got = src.cookies(HOSTS)
+        assert sorted(c.value for c in got) == ["fake-avenue", "fake-crowdmark"], got
+        assert calls.uris and all(home in urllib.parse.unquote(u) for u in calls.uris), calls.uris
+
+
+# AC6 — MACTRACK_COOKIES names the store; the default store under the temporary HOME is not opened
+def test_qb_env_path():
+    from sources import HOSTS
+    from sources.session import QutebrowserSource
+
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as other:
+        default = cookie_store(Path(home) / ".local/share/qutebrowser/webengine/Cookies",
+                               [{"host": "avenue.mcmaster.ca", "value": "fake-default"}])
+        chosen = cookie_store(Path(other) / "Cookies", [{"host": "avenue.mcmaster.ca", "value": "fake-chosen"}])
+        with env(HOME=home, MACTRACK_COOKIES=str(chosen)), count_connects() as calls:
+            got = QutebrowserSource().cookies(HOSTS)
+        assert [c.value for c in got] == ["fake-chosen"], got
+        assert calls.uris, "the reader opened no store"
+        assert not any(str(default.parent) in urllib.parse.unquote(u) for u in calls.uris), calls.uris
+
+
+# AC7 + AC20 (reader part) — the reader reads a copy: the bytes, the mtime and the directory of the store do not change
+def test_qb_reads_copy():
+    import os
+
+    with tempfile.TemporaryDirectory() as d:
+        store = cookie_store(Path(d) / "Cookies", QB_ROWS)
+        before = (store.read_bytes(), os.stat(store).st_mtime_ns, sorted(os.listdir(d)))
+        time.sleep(0.02)
+        for _ in range(2):
+            assert len(qb_read(store)) == 2
+        after = (store.read_bytes(), os.stat(store).st_mtime_ns, sorted(os.listdir(d)))
+        assert after == before, "the reader changed the store or its directory"
+        from sources import session
+
+        assert not hasattr(session.QutebrowserSource, "write"), "the reader must not write cookies to the store"
+
+
+# AC8 — a store that a writer has open (with a RESERVED lock and an uncommitted row) reads as the closed file
+def test_qb_open_by_writer():
+    with tempfile.TemporaryDirectory() as d:
+        store = cookie_store(Path(d) / "Cookies", QB_ROWS)
+        closed = qb_read(store)
+        writer = sqlite3.connect(store, isolation_level=None)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE cookies SET value = 'fake-uncommitted'")
+            opened = qb_read(store)
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+        assert opened == closed, (opened, closed)
+
+
+# AC9 + AC10 (locked) — a store that stays locked: 3 attempts, below 1 second in total, cause `locked`
+def test_qb_locked():
+    with tempfile.TemporaryDirectory() as d:
+        store = cookie_store(Path(d) / "Cookies", QB_ROWS)
+        writer = sqlite3.connect(store, isolation_level=None)
+        try:
+            writer.execute("BEGIN EXCLUSIVE")
+            with count_connects() as calls:
+                start = time.monotonic()
+                e = qb_error(store)
+                spent = time.monotonic() - start
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+        assert e.cause == "locked", e.cause
+        assert str(e) == "browser cookie store could not be read: locked", str(e)
+        assert len(calls.uris) == 3, calls.uris
+        assert spent < 1.0, spent
+        assert len(qb_read(store)) == 2, "a released store reads again"
+
+
+# AC10 — absent, unreadable and unknown schema stores give their cause in the error message
+def test_qb_store_errors():
+    import os
+
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        cases = [("absent", d / "absent" / "Cookies")]
+        folder = d / "folder"
+        folder.mkdir()
+        cases.append(("unreadable", folder))  # a directory in place of a file (also unreadable as root)
+        if os.geteuid() != 0:
+            locked_out = cookie_store(d / "mode000" / "Cookies", QB_ROWS)
+            locked_out.chmod(0)
+            cases.append(("unreadable", locked_out))
+        not_db = d / "notdb"
+        not_db.write_bytes(b"fake-not a SQLite file " * 64)
+        cases.append(("unknown schema", not_db))
+        other = d / "other.db"
+        db = sqlite3.connect(other)
+        db.execute("CREATE TABLE logins(origin_url TEXT)")
+        db.commit()
+        db.close()
+        cases.append(("unknown schema", other))
+        old = d / "old.db"
+        db = sqlite3.connect(old)  # a cookies table without last_update_utc
+        db.execute("CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT,"
+                   " expires_utc INTEGER, is_secure INTEGER, is_persistent INTEGER)")
+        db.commit()
+        db.close()
+        cases.append(("unknown schema", old))
+        empty = d / "empty"
+        empty.write_bytes(b"")
+        cases.append(("unknown schema", empty))
+        for cause, path in cases:
+            e = qb_error(path)
+            assert e.cause == cause, (path.name, e.cause, cause)
+            assert str(e) == f"browser cookie store could not be read: {cause}", str(e)
+        assert not (d / "absent").exists(), "the reader made a file or directory for an absent store"
+        assert empty.read_bytes() == b"", "the reader wrote to an empty file"
+
+
+# AC11 — a plain value with an empty encrypted_value: the value text, with name, host, path, secure and expiry
+def test_qb_plain_value():
+    with tempfile.TemporaryDirectory() as d:
+        store = cookie_store(Path(d) / "Cookies", [
+            {"host": "avenue.mcmaster.ca", "name": "d2lSecureSessionVal", "value": "fake-plain value=1;x",
+             "path": "/d2l", "secure": True, "expires": QB_EXPIRES, "updated": QB_UPDATED},
+            {"host": "www.childsmath.ca", "name": "PHPSESSID", "value": "fake-session", "secure": False,
+             "expires": None},
+            # Plan ambiguity 1: an encrypted row is skipped, without an error, and is not decrypted.
+            {"host": "app.crowdmark.com", "name": "enc", "value": "", "encrypted": b"fake-v10encrypted"},
+        ])
+        got = {c.name: c for c in qb_read(store)}
+        assert set(got) == {"d2lSecureSessionVal", "PHPSESSID"}, set(got)
+        c = got["d2lSecureSessionVal"]
+        assert (c.host, c.name, c.value, c.path, c.secure, c.expires) == \
+            ("avenue.mcmaster.ca", "d2lSecureSessionVal", "fake-plain value=1;x", "/d2l", True, QB_EXPIRES), c
+        assert abs(c.updated - QB_UPDATED) < 1e-3, c.updated
+        s = got["PHPSESSID"]
+        assert (s.host, s.value, s.path, s.secure, s.expires) == ("www.childsmath.ca", "fake-session", "/", False, None), s
+
+
+# Risk R9 — "?", "#" and "%" in the store path do not change the file: URI or remove mode=ro
+def test_qb_path_uri_chars():
+    import os
+
+    with tempfile.TemporaryDirectory() as d:
+        store = cookie_store(Path(d) / "a?mode=rwc#b%41 c" / "Cookies?x", QB_ROWS)
+        before = (store.read_bytes(), os.stat(store).st_mtime_ns, sorted(os.listdir(d)))
+        assert sorted(c.value for c in qb_read(store)) == ["fake-avenue", "fake-crowdmark"]
+        e = qb_error(Path(d) / "a?mode=rwc#b%41 c" / "absent?mode=rwc")
+        assert e.cause == "absent", e.cause
+        after = (store.read_bytes(), os.stat(store).st_mtime_ns, sorted(os.listdir(d)))
+        assert after == before, (before[2], after[2])
+        assert sorted(os.listdir(store.parent)) == ["Cookies?x"], os.listdir(store.parent)
+
+
+# Plan Step 3 — the cookie_store helper refuses a value that does not start with "fake-"
+def test_fixture_values_fake():
+    with tempfile.TemporaryDirectory() as d:
+        for bad in ({"host": "avenue.mcmaster.ca", "value": "0123456789abcdef"},
+                    {"host": "avenue.mcmaster.ca", "value": "", "encrypted": b"v10real"},
+                    {"host": "avenue.mcmaster.ca", "value": ""}):
+            try:
+                cookie_store(Path(d) / "Cookies", [{"host": "app.crowdmark.com", "value": "fake-ok"}, bad])
+            except ValueError as e:
+                assert "fake-" in str(e), e
+            else:
+                raise AssertionError(f"cookie_store accepted {bad}")
+            assert not (Path(d) / "Cookies").exists(), "cookie_store wrote a file before the check"
+        assert cookie_store(Path(d) / "Cookies", [{"host": "app.crowdmark.com", "value": "fake-ok"}]).exists()
+
+
 
 if __name__ == "__main__":
     failed = 0
