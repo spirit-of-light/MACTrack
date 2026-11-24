@@ -5037,6 +5037,273 @@ def test_sync_error_url_no_query():
         assert f"crowdmark: {message}" in text and "?" not in text and "filter" not in text, text
 
 
+# ---- Spec MCT-001 Step 10: the SSO replay in the sync ----------------------------------------------
+# The replay chains are the synthetic chains of Step 8, in a full sync with FakeWeb (AC60).
+
+MS_ROWS = [{"host": ".login.microsoftonline.com", "name": "ESTSAUTHPERSISTENT", "value": "fake-ests-persistent"},
+           {"host": "login.microsoftonline.com", "name": "buid", "value": "fake-buid"}]
+REPLAY_ROWS = SYNC_ROWS + MS_ROWS
+MYCOURSES = CLL + "/d2l/le/manageCourses/api/mycourses"
+CHM_START = ("https://login.microsoftonline.com/44376307-b429-42ad-8c25-28cd496f4772/oauth2/v2.0/authorize"
+             "?client_id=9132e1a8-fef6-4c34-bddb-de7608a2381a&response_type=code&response_mode=query"
+             "&scope=https%3A%2F%2Fgraph.microsoft.com%2FUser.Read")
+AV_START = "https://avenue.mcmaster.ca/login.php?target=%2Fd2l%2Fhome"
+
+
+def add_cookie(reply, header):
+    """The same reply with one more Set-Cookie header."""
+    from sources.client import Reply
+
+    return Reply(reply.status, [*reply.headers, ("Set-Cookie", header)], reply.body)
+
+
+def renewed(cookie, good, login):
+    """A route that gives good when the request sends the cookie (name=value), else login."""
+    def reply(req):
+        return good if cookie in req.headers.get("Cookie", "") else login
+    return reply
+
+
+def chm_login():
+    return html_page(PY_CM_LOGIN_PAGE)
+
+
+def replay_web(avenue_new="fake-new-d2l", childsmath_new="fake-new-php", ests="fake-new-ests"):
+    """sync_web() with the Avenue and the childsmath replay chains. Avenue (mycourses) and childsmath
+    (student_admin.php) answer with a login page, except for a request with the cookie of the replay.
+    The Entra page sets a Microsoft cookie (AC16)."""
+    web = sync_web()
+    av = avenue_sso_web()
+    av.routes[("GET", SAML2)] = add_cookie(saml_page(), f"ESTSAUTH={ests}; Domain=login.microsoftonline.com; Path=/; Secure")
+    web.routes.update(av.routes)
+    web.routes.update({
+        ("GET", CHM_START): web_reply(302, location=CHM_CODE),
+        ("GET", CHM_CODE): web_reply(302, location="main_intro.php", cookies=["PHPSESSID=fake-new-php; Path=/; Secure"]),
+        ("GET", CHM + "/main_intro.php"): web_reply(200, ctype="text/html", body="<p>Welcome</p>"),
+    })
+    web.routes[("GET", MYCOURSES)] = renewed(f"d2lSessionVal={avenue_new}", json_reply(AV_COURSES),
+                                             web_reply(200, ctype="text/html", body="<p>Log in</p>"))
+    for area, admin in (("1bStuff", CHM_1B_ADMIN), ("1zStuff", CHM_1Z_ADMIN)):
+        web.routes[("GET", f"{CHM}/{area}/student_admin.php")] = renewed(
+            f"PHPSESSID={childsmath_new}", html_page(admin), chm_login())
+    return web
+
+
+def assert_log_safe(text):
+    assert "fake-" not in text and "?" not in text and "code=" not in text, text
+
+
+# AC35, AC41, AC16 — Avenue is `login needed`: one replay from the Avenue start URL with the Microsoft
+# cookies, then a second Avenue run with the renewed session; the status is the result of that run
+def test_sync_avenue_replay_rerun():
+    web = replay_web(childsmath_new="fake-childsmath")  # childsmath has a good session
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        assert s.status()["avenue"] == ("ok", None), s.status()
+        assert s.sids("avenue") == expected_sids()["avenue"]
+        urls = web.urls()
+        assert urls.count(AV_START) == 2 and urls.count(SAML2) == 1 and CHM_START not in urls, urls  # one replay
+        start = urls.index(AV_START)
+        assert urls[0] == MYCOURSES and urls[start - 1] == MYCOURSES and urls[start + 6] == MYCOURSES, urls
+        assert urls.count(MYCOURSES) == 2, urls
+        assert urls[start:start + 6] == [AV_START, SAML2, ACS, AV_START, SSOLOGIN, CLL + "/d2l/home"], urls
+        # The Microsoft cookies of the browser go only to login.microsoftonline.com (AC35).
+        for q in web.requests:
+            sent = q.headers.get("Cookie", "")
+            ms = q.url.startswith(MS + "/")
+            assert ("ESTSAUTHPERSISTENT=fake-ests-persistent" in sent) == ms, (q.url, sent)
+            assert ("buid=fake-buid" in sent) == ms, (q.url, sent)
+        # The second run uses the renewed session cookie, not the expired one.
+        second = [q.headers.get("Cookie", "") for q in web.requests[start + 6:] if q.url.startswith(CLL + "/d2l/")]
+        assert second and all(c == "d2lSessionVal=fake-new-d2l" for c in second), second
+        # AC16: session.json holds the cookies of the replay, the Microsoft cookie included.
+        records = json.loads(s.session.read_text())["cookies"]
+        got = {(r["host"], r["name"], r["value"], r["received"]) for r in records}
+        assert got == {(".login.microsoftonline.com", "ESTSAUTH", "fake-new-ests", NOW),
+                       ("avenue.mcmaster.ca", "SimpleSAMLAuthToken", "fake-ssaml-token", NOW),
+                       ("avenue.cllmcmaster.ca", "d2lSessionVal", "fake-new-d2l", NOW)}, got
+        assert f"avenue: login needed: {MYCOURSES}" in text, text
+        assert_log_safe(text)
+
+
+# AC36, AC41 — childsmath is `login needed`: one replay from the authorize URL, then a second childsmath run
+def test_sync_childsmath_replay_rerun():
+    web = replay_web(avenue_new="fake-avenue")  # Avenue has a good session
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        assert s.status()["childsmath"] == ("ok", None), s.status()
+        assert s.sids("childsmath") == expected_sids()["childsmath"]
+        urls = web.urls()
+        assert urls.count(CHM_START) == 1 and AV_START not in urls, urls
+        start = urls.index(CHM_START)
+        assert urls[start - 1] == f"{CHM}/1bStuff/student_admin.php", urls
+        assert urls[start:start + 3] == [CHM_START, CHM_CODE, CHM + "/main_intro.php"], urls
+        assert urls[start + 3:start + 9] == [f"{CHM}/{a}/{p}" for a in ("1bStuff", "1zStuff")
+                                             for p in ("student_admin.php", "marks.php", "announce.php")], urls
+        assert "ESTSAUTHPERSISTENT=fake-ests-persistent" in web.requests[start].headers.get("Cookie", "")
+        second = [q.headers.get("Cookie", "") for q in web.requests[start + 3:] if q.url.startswith(CHM + "/")]
+        assert second and all(c == "PHPSESSID=fake-new-php" for c in second), second
+        records = json.loads(s.session.read_text())["cookies"]
+        assert {(r["host"], r["name"], r["value"]) for r in records} == {
+            ("www.childsmath.ca", "PHPSESSID", "fake-new-php")}, records
+        assert f"childsmath: login needed: {CHM}/1bStuff/student_admin.php" in text, text
+        assert_log_safe(text)
+
+
+# AC42 — the second run is `login needed` again: no second replay; one replay start URL for each source
+def test_sync_one_replay_per_source():
+    web = replay_web(avenue_new="fake-never", childsmath_new="fake-never")
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == {**ALL_OK, "avenue": "login needed", "childsmath": "login needed"}, out
+        assert s.status()["avenue"] == ("login needed", None) and s.status()["childsmath"] == ("login needed", None)
+        assert s.status()["crowdmark"] == ("ok", None)
+        urls = web.urls()
+        assert urls.count(AV_START) == 2, urls  # one replay: the chain requests login.php two times
+        assert urls.count(SAML2) == 1 and urls.count(SSOLOGIN) == 1, urls
+        assert urls.count(CHM_START) == 1, urls
+        assert urls.count(MYCOURSES) == 2 and urls.count(f"{CHM}/1bStuff/student_admin.php") == 2, urls
+        assert s.sids("avenue") == [] and s.sids("childsmath") == []
+        assert_log_safe(text)
+
+
+def syllabus_login_web(avenue_new="fake-new-d2l"):
+    """replay_web() where course 111 has a Simple Syllabus LTI outline. The LTI launch ends at the
+    Avenue login page, except with the cookie of the replay. Avenue mycourses answers with any cookie."""
+    web = replay_web(avenue_new="fake-avenue", childsmath_new="fake-childsmath")
+    lti = lti_web()
+    authenticate = ("GET", CLL + "/d2l/lti/authenticate?state=fake-state")
+    lti.routes[authenticate] = renewed(f"d2lSessionVal={avenue_new}", lti.routes[authenticate],
+                                       web_reply(302, location=CLL + "/d2l/login?target=fake-t"))
+    lti.routes[("GET", CLL + "/d2l/login?target=fake-t")] = web_reply(200, ctype="text/html", body="<p>Log in</p>")
+    web.routes.update(lti.routes)
+    return web
+
+
+# AC43 — a Simple Syllabus login page gives no Simple Syllabus replay: the Avenue replay, then a second
+# Avenue run; with an Avenue replay already done in this sync, no other replay
+def test_sync_syllabus_login_avenue_replay():
+    lti_login = ("POST", SS + "/ui/lti-login")
+    api2 = SS + "/api2/doc-full-page-get?code=ab12cd"
+    web = syllabus_login_web()
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        assert s.sids("avenue") == expected_sids()["avenue"]
+        urls = web.urls()
+        assert urls.count(AV_START) == 2 and urls.count(SAML2) == 1, urls  # one Avenue replay
+        assert CHM_START not in urls and not any(u.startswith(SS + "/login") for u in urls), urls
+        start = urls.index(AV_START)
+        posts = [i for i, q in enumerate(web.requests) if (q.method, q.url) == lti_login]
+        assert len(posts) == 2 and posts[0] < start < posts[1], (posts, start)
+        assert urls.count(MYCOURSES) == 2 and urls.index(api2) > start, urls
+        assert f"outline for {AV_C1}: login needed: {SS}/ui/lti-login" in text, text
+        assert_log_safe(text)
+    # Avenue was `login needed` and had its replay; the second run finds the Simple Syllabus login:
+    # no second replay, and the status is the result of the second run.
+    web = syllabus_login_web(avenue_new="fake-never")
+    web.routes[("GET", MYCOURSES)] = renewed("d2lSessionVal=fake-new-d2l", json_reply(AV_COURSES),
+                                             web_reply(200, ctype="text/html", body="<p>Log in</p>"))
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        urls = web.urls()
+        assert urls.count(SAML2) == 1 and urls.count(MYCOURSES) == 2, urls
+        assert [q.url for q in web.requests if (q.method, q.url) == lti_login] == [lti_login[1]], urls
+        assert api2 not in urls, urls
+    # The replay stops: the Avenue source keeps the result of its first run, with its items.
+    web = syllabus_login_web()
+    web.routes[("GET", SAML2)] = saml_page(action="https://evil.example/acs")
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        assert s.sids("avenue") == expected_sids()["avenue"]
+        assert web.urls().count(MYCOURSES) == 1 and web.urls().count(AV_START) == 1, web.urls()
+        assert "SSO replay for avenue stopped at" in text, text
+
+
+# AC44 — Crowdmark is `login needed`: no replay and no LTI launch to Crowdmark, also with Microsoft cookies
+def test_sync_crowdmark_no_replay():
+    web = replay_web(avenue_new="fake-avenue", childsmath_new="fake-childsmath")
+    web.routes[("GET", CM_API + "/v2/student/courses")] = web_reply(401, ctype="text/html", body="<p>Sign in</p>")
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == {**ALL_OK, "crowdmark": "login needed"}, out
+        assert s.status()["crowdmark"] == ("login needed", None), s.status()
+        urls = web.urls()
+        assert [u for u in urls if "crowdmark" in u] == [CM_API + "/v2/student/courses"], urls
+        assert not any(u.startswith(MS + "/") for u in urls), urls
+        assert AV_START not in urls and not any("/lti/" in u for u in urls), urls
+
+
+# AC38-AC40 in a sync — a replay that stops gives `login needed` in the status table; no second run
+def test_sync_replay_stops_login_needed():
+    def password_page():
+        return web_reply(200, ctype="text/html", body=(
+            '<html><body><form method="post" action="/tenant-id/login"><input type="email" name="login">'
+            '<input type="password" name="passwd"><input type="hidden" name="flowToken" value="fake-flow">'
+            '</form></body></html>'))
+
+    def loop(web):  # AC39: a redirect chain with no end
+        hop = "https://avenue.mcmaster.ca/hop/{}".format
+        web.routes[("GET", AV_START)] = web_reply(302, location=hop(1))
+        for k in range(1, 25):
+            web.routes[("GET", hop(k))] = web_reply(302, location=hop(k + 1))
+
+    cases = {
+        "AC38 form off the list": lambda web: web.routes.update({("GET", SAML2): saml_page(action="https://evil.example/acs")}),
+        "AC39 hop limit": loop,
+        "AC40 password page": lambda web: web.routes.update({("GET", SAML2): password_page()}),
+    }
+    for name, change in cases.items():
+        web = replay_web(childsmath_new="fake-childsmath")
+        change(web)
+        with sync_env(REPLAY_ROWS) as s:
+            out, text = s.run(web)
+            assert out == {**ALL_OK, "avenue": "login needed"}, (name, out)
+            assert s.status()["avenue"] == ("login needed", None), (name, s.status())
+            urls = web.urls()
+            assert urls.count(MYCOURSES) == 1, (name, urls)  # no second run
+            assert not any(q.method == "POST" for q in web.requests), (name, urls)
+            assert "https://evil.example/acs" not in urls and "SSO replay for avenue stopped at" in text, (name, text)
+            assert_log_safe(text)
+    # AC40 for childsmath: the authorize URL gives the password page.
+    web = replay_web(avenue_new="fake-avenue")
+    web.routes[("GET", CHM_START)] = password_page()
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == {**ALL_OK, "childsmath": "login needed"}, out
+        assert s.status()["childsmath"] == ("login needed", None), s.status()
+        assert web.urls().count(f"{CHM}/1bStuff/student_admin.php") == 1, web.urls()
+        assert not any(q.method == "POST" for q in web.requests), web.urls()
+        assert f"SSO replay for childsmath stopped at {MS}/44376307-b429-42ad-8c25-28cd496f4772/oauth2/v2.0/authorize" \
+            in text, text
+        assert_log_safe(text)
+
+
+# AC45 — no quiet hours: at a local time of 23:00, 02:00, 05:59 and 12:00, the replays and the result are the same
+def test_sync_no_quiet_hours():
+    import server
+    from sources.session import QutebrowserSource
+
+    day = time.localtime(NOW)
+    results = {}
+    for hour, minute in ((23, 0), (2, 0), (5, 59), (12, 0)):
+        now = time.mktime((day.tm_year, day.tm_mon, day.tm_mday, hour, minute, 0, 0, 0, -1))
+        assert time.localtime(now)[3:5] == (hour, minute)
+        web = replay_web()
+        with sync_env(REPLAY_ROWS) as s, capture_log():
+            out = server.run_sync(s.db, QutebrowserSource(str(s.store)), session_path=str(s.session),
+                                  transport=web, now=now)
+            results[(hour, minute)] = (out, s.status(), [(q.method, q.url) for q in web.requests])
+    first = results[(12, 0)]
+    assert first[0] == ALL_OK, first[0]
+    assert first[2].count((("GET", AV_START))) == 2 and first[2].count(("GET", CHM_START)) == 1, first[2]
+    for at, got in results.items():
+        assert got == first, (at, got[0], got[1])
+
 
 if __name__ == "__main__":
     failed = 0

@@ -7,7 +7,16 @@ avenue, crowdmark and childsmath, each in isolation: an exception of one source 
 others (AC31). Each source gives one body to the ingest callback. When the callback raises
 ValueError, the source gets a status-only `error` body with "server rejected sync: <reason>" (AC33).
 After all sources, the sync reads the deferred Simple Syllabus docs. At the end, it writes the
-cookies that it received to session.json (AC16, AC61).
+cookies that it received to session.json (AC16, AC61). These include the Microsoft cookies that an
+SSO replay received.
+
+When avenue or childsmath is `login needed`, the sync does one SSO replay for that source with the
+Microsoft cookies of the jar, and then runs that source once more. The status is the result of
+the second run (AC35, AC36, AC41). A login page in the Simple Syllabus LTI launch of the Avenue
+fetcher also causes the Avenue replay and a second Avenue run (AC43). Each of the two sources gets
+one replay at most in a sync (AC42). Crowdmark gets no replay (AC44). When a replay stops, the
+source keeps the result of its first run: `login needed` for an expired session (AC38-AC40). The
+sync and the replay do not look at the local time: they have no quiet hours (AC45).
 
 When the browser cookie store cannot be read, each source gets `error` with the cause, and the sync
 sends no request (AC9, AC10). The sync never writes to the browser cookie store (AC20).
@@ -22,13 +31,14 @@ No log text and no status message has a query string, a cookie value or a form v
 import logging
 import time
 
-from . import HOSTS, avenue, childsmath, crowdmark, store
+from . import HOSTS, avenue, childsmath, crowdmark, sso, store
 from .avenue import LtiError
 from .childsmath import NoArea
 from .client import Client, FetchError, LoginNeeded
 from .session import CookieStoreError, QutebrowserSource
 
 SOURCES = ("avenue", "crowdmark", "childsmath")
+REPLAY_SOURCES = ("avenue", "childsmath")  # the sources with an SSO replay; Crowdmark has none (AC44)
 # The errors of this package. Their text has no secret, so it can go to the status table and the log.
 SAFE_ERRORS = (FetchError, LoginNeeded, LtiError, NoArea, CookieStoreError)
 
@@ -50,6 +60,7 @@ class Sync:
         self.ingest, self.store_categories, self.outline_file = ingest, store_categories, outline_file
         self.session_path, self.transport, self.now = session_path, transport, now
         self.client, self.docs, self.statuses = None, [], {}
+        self.replayed = set()  # the sources that had their SSO replay in this sync (AC42)
 
     def clock(self):
         return time.time() if self.now is None else self.now
@@ -90,7 +101,8 @@ class Sync:
         self.statuses[source] = body["status"]
 
     def fetch(self, source):
-        """Run the fetcher of source, and give its body for ingest(). Raise as the fetcher does."""
+        """Run the fetcher of source. Give (body for ingest(), deferred Simple Syllabus docs, syllabus
+        login flag). Raise as the fetcher does."""
         if source == "avenue":
             r = avenue.fetch(self.client, self.outline_file, self.store_categories)
         elif source == "crowdmark":
@@ -102,19 +114,43 @@ class Sync:
         for key in ("category_marks", "course_info"):
             if r.get(key):
                 body[key] = r[key]
-        self.docs += r.get("syllabus_docs") or []
-        return body
+        return body, r.get("syllabus_docs") or [], bool(r.get("syllabus_login"))
 
-    def run_source(self, source):
-        """Fetch and store one source. An exception gives `login needed` or `error`, and never stops the sync (AC31)."""
+    def attempt(self, source):
+        """Run the fetcher of source one time. Give (body, deferred docs, renew). renew is True when
+        the source is `login needed`, or when Simple Syllabus found a login page (AC43). An exception
+        gives `login needed` or `error`, and never stops the sync (AC31)."""
         try:
-            body = self.fetch(source)
+            return self.fetch(source)
         except LoginNeeded as e:
             log.warning("%s: %s", source, reason(e))
-            body = {"source": source, "status": "login needed", "items": []}
+            return {"source": source, "status": "login needed", "items": []}, [], True
         except Exception as e:
             log.error("%s: %s", source, reason(e))
-            body = {"source": source, "status": "error", "error": reason(e), "items": []}
+            return {"source": source, "status": "error", "error": reason(e), "items": []}, [], False
+
+    def replay(self, source):
+        """Do the SSO replay of source, one time in this sync at most (AC42). Give True when the replay
+        reached the success page of the source. The replay puts the renewed cookies in the jar."""
+        if source not in REPLAY_SOURCES or source in self.replayed:
+            return False
+        self.replayed.add(source)
+        try:
+            sso.replay(self.client, source)
+        except LoginNeeded:  # ReplayStopped: sso.py wrote it to the log (AC38-AC40)
+            return False
+        except Exception as e:
+            log.error("%s: SSO replay: %s", source, reason(e))
+            return False
+        return True
+
+    def run_source(self, source):
+        """Fetch and store one source. When the source needs a renewed session, do its SSO replay and
+        run it once more; the second run gives the status (AC41, AC43)."""
+        body, docs, renew = self.attempt(source)
+        if renew and self.replay(source):
+            body, docs, _ = self.attempt(source)
+        self.docs += docs  # only the docs of the run that gives the body: no doc is read two times
         self.store(body)
 
     def read_docs(self):
