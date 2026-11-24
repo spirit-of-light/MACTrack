@@ -14,9 +14,22 @@ When avenue or childsmath is `login needed`, the sync does one SSO replay for th
 Microsoft cookies of the jar, and then runs that source once more. The status is the result of
 the second run (AC35, AC36, AC41). A login page in the Simple Syllabus LTI launch of the Avenue
 fetcher also causes the Avenue replay and a second Avenue run (AC43). Each of the two sources gets
-one replay at most in a sync (AC42). Crowdmark gets no replay (AC44). When a replay stops, the
-source keeps the result of its first run: `login needed` for an expired session (AC38-AC40). The
-sync and the replay do not look at the local time: they have no quiet hours (AC45).
+one replay at most in a sync (AC42). Crowdmark gets no replay (AC44). The sync and the replay do
+not look at the local time: they have no quiet hours (AC45).
+
+A replay gives one outcome: `ok` (the success page), `stopped` (ReplayStopped), `error` (a
+FetchError) or `skipped`. The sync skips a replay, and sends no request of it, when session.json
+records an attempt for that source less than REPLAY_PAUSE_MIN minutes before now. This applies
+across server starts and `server.py --sync` runs, because they use the same session.json (AC68).
+The sync records the start time of each replay attempt in session.json; a skip is not an attempt
+(AC69). After a first run with `login needed`, `stopped` and `skipped` keep `login needed`
+(AC38-AC40, AC68), and `error` gives the status `error` (AC67). After a first Avenue run with `ok`,
+each outcome except `ok` keeps the items and the status of that run; only the log records the
+problem (AC65, AC70).
+
+A deferred Simple Syllabus doc that gives a login page causes the Avenue replay when Avenue had no
+replay in this sync. After the outcome `ok`, the sync reads that doc one more time (AC66). The docs
+are read after all statuses are stored, so a doc never changes a status (AC70).
 
 When the browser cookie store cannot be read, each source gets `error` with the cause, and the sync
 sends no request (AC9, AC10). The sync never writes to the browser cookie store (AC20).
@@ -42,6 +55,8 @@ REPLAY_SOURCES = ("avenue", "childsmath")  # the sources with an SSO replay; Cro
 # The errors of this package. Their text has no secret, so it can go to the status table and the log.
 SAFE_ERRORS = (FetchError, LoginNeeded, LtiError, NoArea, CookieStoreError)
 
+REPLAY_PAUSE_MIN = 30  # no SSO replay of a source less than 30 minutes after its last attempt (AC68)
+
 log = logging.getLogger("mactrack")
 
 
@@ -61,6 +76,8 @@ class Sync:
         self.session_path, self.transport, self.now = session_path, transport, now
         self.client, self.docs, self.statuses = None, [], {}
         self.replayed = set()  # the sources that had their SSO replay in this sync (AC42)
+        self.replays = {}  # {source: Unix seconds}: the last replay attempt of each source (AC68)
+        self.attempts = {}  # {source: Unix seconds}: the replay attempts of this sync, for session.json (AC69)
 
     def clock(self):
         return time.time() if self.now is None else self.now
@@ -81,6 +98,7 @@ class Sync:
         except ValueError as e:  # a bad session.json costs only its cookies; the text has no value
             log.warning("%s, not used", e)
             saved = []
+        self.replays = store.load_replays(self.path())  # a bad record gives {}: the replay is allowed
         return store.merge(browser, saved)  # browser cookies first: they win when the times are equal
 
     def store(self, body):
@@ -130,51 +148,95 @@ class Sync:
             return {"source": source, "status": "error", "error": reason(e), "items": []}, [], False
 
     def replay(self, source):
-        """Do the SSO replay of source, one time in this sync at most (AC42). Give True when the replay
-        reached the success page of the source. The replay puts the renewed cookies in the jar."""
+        """Do the SSO replay of source, one time in this sync at most (AC42). Give (outcome, message):
+        - ("ok", None): the replay reached the success page; it put the renewed cookies in the jar;
+        - ("stopped", None): the replay stopped (AC38-AC40); sso.py wrote the stop to the log;
+        - ("error", message): a request of the replay failed; message is "SSO replay for <source>:
+          <reason>", with no query string (AC67, AC13);
+        - ("skipped", None): the last attempt is less than REPLAY_PAUSE_MIN minutes before now (AC68).
+        Give (None, None) when the source has no replay or had its replay in this sync (AC42, AC44).
+
+        Before the first request, the start time goes to the record of attempts (AC69). A skip is not
+        an attempt: it sends no request and does not change the recorded time."""
         if source not in REPLAY_SOURCES or source in self.replayed:
-            return False
+            return None, None
+        now = self.clock()
+        last = self.replays.get(source)
+        if last is not None and 0 <= now - last < REPLAY_PAUSE_MIN * 60:
+            log.warning("%s: SSO replay skipped, last attempt %d min ago", source, (now - last) // 60)
+            return "skipped", None
         self.replayed.add(source)
+        self.replays[source] = self.attempts[source] = now
         try:
             sso.replay(self.client, source)
-        except LoginNeeded:  # ReplayStopped: sso.py wrote it to the log (AC38-AC40)
-            return False
-        except Exception as e:
-            log.error("%s: SSO replay: %s", source, reason(e))
-            return False
-        return True
+        except LoginNeeded as e:  # ReplayStopped: sso.py wrote it to the log (AC38-AC40)
+            if not isinstance(e, sso.ReplayStopped):
+                log.warning("%s: SSO replay: %s", source, reason(e))
+            return "stopped", None
+        except Exception as e:  # a FetchError gives its safe text; another error only its class name
+            message = f"SSO replay for {source}: {reason(e)}"
+            log.error("%s: %s", source, message)
+            return "error", message
+        return "ok", None
 
     def run_source(self, source):
         """Fetch and store one source. When the source needs a renewed session, do its SSO replay and
-        run it once more; the second run gives the status (AC41, AC43)."""
+        run it once more; the second run gives the status (AC41, AC43). When the replay does not give
+        `ok`, the outcome and the first run give the status (AC65, AC67, AC68, AC70)."""
         body, docs, renew = self.attempt(source)
-        if renew and self.replay(source):
-            body, docs, _ = self.attempt(source)
+        if renew:
+            outcome, message = self.replay(source)
+            if outcome == "ok":
+                body, docs, _ = self.attempt(source)
+            elif body["status"] == "ok":  # the Simple Syllabus login page of AC65: keep the first run (AC70)
+                if outcome is not None:
+                    log.warning("%s: SSO replay %s, the result of the first run is kept", source, outcome)
+            elif outcome == "error":  # AC67: a network error is not `login needed`
+                body = {"source": source, "status": "error", "error": message, "items": []}
         self.docs += docs  # only the docs of the run that gives the body: no doc is read two times
         self.store(body)
 
+    def read_doc(self, d):
+        """Read one deferred Simple Syllabus doc, and store its categories. On a login page, do the
+        Avenue replay when Avenue had no replay in this sync, and after the outcome `ok`, read the
+        doc one more time (AC66, AC42). Each problem goes to the log only (AC70)."""
+        try:
+            categories = avenue.doc_categories(self.client, d["code"])
+        except LoginNeeded as e:
+            log.warning("Simple Syllabus outline for %s: %s", d["course"], reason(e))
+            outcome, _ = self.replay("avenue")
+            if outcome != "ok":
+                if outcome is not None:
+                    log.warning("Simple Syllabus outline for %s: SSO replay for avenue %s, not read again",
+                                d["course"], outcome)
+                return
+            categories = avenue.doc_categories(self.client, d["code"])
+        self.store_categories(d["course"], categories)
+
     def read_docs(self):
         """Read the deferred Simple Syllabus docs. Do this after all sources, so that an LTI launch of an
-        earlier course has opened the Simple Syllabus session. Each failure goes to the log only."""
+        earlier course has opened the Simple Syllabus session. All statuses are stored before this, so
+        a doc changes no status. Each failure goes to the log only (AC70)."""
         for d in self.docs:
             try:
-                self.store_categories(d["course"], avenue.doc_categories(self.client, d["code"]))
+                self.read_doc(d)
             except Exception as e:
                 log.warning("Simple Syllabus outline for %s: %s", d["course"], reason(e))
         self.docs = []
 
     def save(self):
-        """Add the received cookies to session.json (AC16, AC18, AC61). A write error goes to the log
-        only: the sources are already stored."""
+        """Add the received cookies and the replay attempts of this sync to session.json (AC16, AC18,
+        AC61, AC69). Write the file also when no cookie was received but a replay was attempted. A
+        write error goes to the log only: the sources are already stored."""
         received = self.client.received
-        if not received:
+        if not received and not self.attempts:
             return
         try:
             try:
-                store.update_session(received, self.path(), self.clock())
+                store.update_session(received, self.path(), self.clock(), replays=self.attempts)
             except ValueError as e:  # a bad session.json: write only the received cookies
                 log.warning("%s, replaced", e)
-                store.write_session(received, self.path(), self.clock())
+                store.write_session(received, self.path(), self.clock(), replays=self.attempts)
         except Exception as e:
             log.error("%s not written: %s", store.SESSION_FILE, type(e).__name__)
 

@@ -5841,6 +5841,383 @@ def test_server_start_syncs():
         assert (Path(s.env["XDG_STATE_HOME"]) / "mactrack" / "sync.lock").is_file()
 
 
+# ---- Plan MCT-001 Step 14: the replay outcome, deferred docs, and the 30-minute pause -------------------
+# Each test has its own session.json in a temporary directory (AC60). The replay chains are the
+# synthetic chains of Steps 8 and 10.
+
+LOGIN_HTML = "<p>Log in</p>"
+DOC_1B03 = f"{SS}/api2/doc-full-page-get?code=zz99abc"  # the deferred doc of childsmath course Math 1B03 F26
+
+
+def net_error():
+    """A route that raises the network FetchError of the urllib transport, with no query string."""
+    from sources.client import FetchError, safe_url
+
+    def reply(req):
+        raise FetchError(f"network error from {safe_url(req.url)}: TimeoutError")
+    return reply
+
+
+def first_login(good):
+    """A route that gives a login page (HTML for a JSON endpoint) on the first request, then good."""
+    calls = []
+
+    def reply(req):
+        calls.append(req)
+        return web_reply(200, ctype="text/html", body=LOGIN_HTML) if len(calls) == 1 else good
+    return reply
+
+
+def stop_password_page():
+    """The Entra password page: the replay stops on it (AC40)."""
+    return web_reply(200, ctype="text/html", body=(
+        '<html><body><form method="post" action="/tenant-id/login"><input type="email" name="login">'
+        '<input type="password" name="passwd"><input type="hidden" name="flowToken" value="fake-flow">'
+        '</form></body></html>'))
+
+
+def stop_hop_loop(web):
+    """A redirect chain from the Avenue start URL with no end: the replay stops after 20 hops (AC39)."""
+    hop = "https://avenue.mcmaster.ca/hop/{}".format
+    web.routes[("GET", AV_START)] = web_reply(302, location=hop(1))
+    for k in range(1, 25):
+        web.routes[("GET", hop(k))] = web_reply(302, location=hop(k + 1))
+
+
+def set_replays(path, cookies=(), **times):
+    """Write a session.json with the replay record times ({source: Unix seconds})."""
+    Path(path).write_text(json.dumps({"version": 1, "cookies": list(cookies), "replays": times}))
+
+
+def session_doc(path):
+    return json.loads(Path(path).read_text())
+
+
+def deferred_login_web(**replay_kw):
+    """replay_web() where Avenue and childsmath have good sessions, and the deferred doc of Math 1B03
+    always gives a login page."""
+    web = replay_web(**{"avenue_new": "fake-avenue", "childsmath_new": "fake-childsmath", **replay_kw})
+    web.routes[("GET", DOC_1B03)] = web_reply(200, ctype="text/html", body=LOGIN_HTML)
+    return web
+
+
+SS_EXPECTED = [{"Assignments": 20, "Final Exam": 50}]
+
+
+# AC69 store part — session.json keeps an optional `replays` record; a write of cookies only keeps it
+def test_store_replay_record():
+    import os
+
+    from sources import store
+
+    with tempfile.TemporaryDirectory() as d:
+        path = str(Path(d) / "session.json")
+        assert store.load_replays(path) == {}  # an absent file
+        store.update_session([], path, NOW, replays={"avenue": NOW})
+        assert store.load_replays(path) == {"avenue": NOW}
+        assert session_doc(path) == {"version": 1, "cookies": [], "replays": {"avenue": NOW}}, session_doc(path)
+        assert mode_of(path) == 0o600
+        # A write of cookies only keeps the record (update and write).
+        store.update_session([st_cookie("d2lSessionVal", "fake-new", NOW + 5)], path, NOW + 10)
+        assert store.load_replays(path) == {"avenue": NOW}
+        assert [c.value for c in store.load_session(path, NOW + 10)] == ["fake-new"]
+        store.write_session(store.load_session(path, NOW + 20), path, NOW + 20)
+        assert store.load_replays(path) == {"avenue": NOW}
+        # A given entry replaces only the entry of its source.
+        store.update_session([], path, NOW, replays={"childsmath": NOW + 1})
+        assert store.load_replays(path) == {"avenue": NOW, "childsmath": NOW + 1}
+        store.update_session([], path, NOW, replays={"avenue": NOW + 2})
+        assert store.load_replays(path) == {"avenue": NOW + 2, "childsmath": NOW + 1}
+        assert [c.value for c in store.load_session(path, NOW)] == ["fake-new"]
+        # A file of VERSION 1 without `replays` stays valid, and gives {}.
+        Path(path).write_text(json.dumps({"version": 1, "cookies": []}))
+        assert store.load_replays(path) == {} and store.load_session(path, NOW) == []
+        # A bad entry is ignored: a time that is not a number, a bool, NaN, and a source with no replay.
+        set_replays(path, avenue="soon", childsmath=True, crowdmark=NOW, other=NOW)
+        assert store.load_replays(path) == {}
+        Path(path).write_text('{"version": 1, "cookies": [], "replays": {"avenue": NaN, "childsmath": 7.5}}')
+        assert store.load_replays(path) == {"childsmath": 7.5}
+        for bad in ('{"version": 1, "cookies": [], "replays": []}', "not json",
+                    json.dumps({"version": 2, "cookies": [], "replays": {"avenue": NOW}})):
+            Path(path).write_text(bad)
+            assert store.load_replays(path) == {}, bad
+        # The next write replaces a bad entry and keeps the good ones; the file mode becomes 0600.
+        set_replays(path, avenue="soon", childsmath=NOW)
+        os.chmod(path, 0o644)
+        store.update_session([], path, NOW, replays={"avenue": NOW + 3})
+        assert session_doc(path)["replays"] == {"avenue": NOW + 3, "childsmath": NOW}, session_doc(path)
+        assert mode_of(path) == 0o600
+        assert not list(Path(d).glob(".session.json.*"))
+
+
+# AC65; changed AC38-AC40 — the Avenue replay that a Simple Syllabus login page starts stops: Avenue
+# keeps the items and the `ok` status of its first run, and the log records the stop
+def test_sync_syllabus_login_replay_stops_keeps_ok():
+    cases = {
+        "AC38 form off the list": lambda web: web.routes.update({("GET", SAML2): saml_page(action="https://evil.example/acs")}),
+        "AC39 hop limit": stop_hop_loop,
+        "AC40 password page": lambda web: web.routes.update({("GET", SAML2): stop_password_page()}),
+    }
+    for name, change in cases.items():
+        web = syllabus_login_web()
+        change(web)
+        with sync_env(REPLAY_ROWS) as s:
+            out, text = s.run(web)
+            assert out == ALL_OK, (name, out, text)
+            assert s.status()["avenue"] == ("ok", None), (name, s.status())
+            assert s.sids("avenue") == expected_sids()["avenue"], name
+            urls = web.urls()
+            assert urls.count(MYCOURSES) == 1, (name, urls)  # no second Avenue run
+            assert "https://evil.example/acs" not in urls, (name, urls)
+            assert "SSO replay for avenue stopped at" in text, (name, text)
+            assert "avenue: SSO replay stopped, the result of the first run is kept" in text, (name, text)
+            assert session_doc(s.session)["replays"] == {"avenue": NOW}, name  # AC69: a stop is an attempt
+            assert_log_safe(text)
+
+
+# AC66, AC42; changed AC43 — a deferred doc with a login page: one Avenue replay after the last source
+# run, then one more read of that doc; no source runs again; no second replay in one sync
+def test_sync_deferred_doc_login_avenue_replay():
+    web = replay_web(avenue_new="fake-avenue", childsmath_new="fake-childsmath")
+    web.routes[("GET", DOC_1B03)] = first_login(json_reply(SS_DOC_JSON))
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        assert s.status() == {k: ("ok", None) for k in ALL_OK}, s.status()
+        urls = web.urls()
+        assert urls.count(AV_START) == 2 and urls.count(SAML2) == 1 and CHM_START not in urls, urls  # one replay
+        start, docs = urls.index(AV_START), [i for i, u in enumerate(urls) if u == DOC_1B03]
+        last_run = max(i for i, u in enumerate(urls) if u.startswith(CHM + "/") or u.startswith(CM_API))
+        assert last_run < docs[0] < start < docs[1], (docs, start, urls)
+        assert urls[start:start + 6] == [AV_START, SAML2, ACS, AV_START, SSOLOGIN, CLL + "/d2l/home"], urls
+        assert urls[start + 6] == DOC_1B03, urls  # the same doc is read again after the replay
+        # Avenue and childsmath are not run again.
+        assert urls.count(MYCOURSES) == 1 and urls.count(f"{CHM}/1bStuff/student_admin.php") == 1, urls
+        assert s.weights("MATH 1B03")["schemes"] == SS_EXPECTED, s.weights("MATH 1B03")
+        assert s.weights("MATH 1ZA3")["schemes"] == SS_EXPECTED, s.weights("MATH 1ZA3")
+        assert f"Simple Syllabus outline for {PY_COURSE}: login needed: {SS}/api2/doc-full-page-get" in text, text
+        assert session_doc(s.session)["replays"] == {"avenue": NOW}
+        assert_log_safe(text)
+    # Avenue had its replay earlier in this sync (expired session): a deferred-doc login page gives no
+    # second replay, and the doc is not read again.
+    web = replay_web(childsmath_new="fake-childsmath")
+    web.routes[("GET", DOC_1B03)] = web_reply(200, ctype="text/html", body=LOGIN_HTML)
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == ALL_OK, (out, text)
+        urls = web.urls()
+        assert urls.count(SAML2) == 1 and urls.count(AV_START) == 2 and urls.count(MYCOURSES) == 2, urls
+        assert urls.index(SAML2) < urls.index(DOC_1B03) and urls.count(DOC_1B03) == 1, urls
+        assert s.weights("MATH 1B03") is None and s.weights("MATH 1ZA3")["schemes"] == SS_EXPECTED
+        assert_log_safe(text)
+
+
+# AC67, AC13 — a network error in the replay after `login needed`: status `error`, with the network
+# cause and no query string; a ReplayStopped still gives `login needed`
+def test_sync_replay_network_error():
+    cases = [
+        ("avenue", dict(childsmath_new="fake-childsmath"), ("GET", SAML2), f"{MS}/tenant-id/saml2", MYCOURSES),
+        ("childsmath", dict(avenue_new="fake-avenue"), ("GET", CHM_START),
+         f"{MS}/44376307-b429-42ad-8c25-28cd496f4772/oauth2/v2.0/authorize", f"{CHM}/1bStuff/student_admin.php"),
+    ]
+    for source, kw, route, where, first in cases:
+        web = replay_web(**kw)
+        web.routes[route] = net_error()
+        with sync_env(REPLAY_ROWS) as s:
+            out, text = s.run(web)
+            assert out == {**ALL_OK, source: "error"}, (source, out, text)
+            status, message = s.status()[source]
+            assert status == "error", s.status()
+            assert message == f"SSO replay for {source}: network error from {where}: TimeoutError", message
+            assert message.startswith(f"SSO replay for {source}: network error from") and "?" not in message
+            assert message in text, text
+            assert web.urls().count(first) == 1, web.urls()  # no second run
+            assert s.sids(source) == [], s.sids(source)
+            assert session_doc(s.session)["replays"] == {source: NOW}
+            assert_log_safe(text)
+    # An error that is not a FetchError gives `error` with its class name only (plan, ambiguity 11).
+    web = replay_web(childsmath_new="fake-childsmath")
+
+    def boom(req):
+        raise RuntimeError("fake-leak?code=fake-oauth-code")
+    web.routes[("GET", SAML2)] = boom
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert s.status()["avenue"] == ("error", "SSO replay for avenue: unexpected RuntimeError"), s.status()
+        assert_log_safe(text)
+    # A ReplayStopped still gives `login needed`.
+    web = replay_web(childsmath_new="fake-childsmath")
+    web.routes[("GET", SAML2)] = saml_page(action="https://evil.example/acs")
+    with sync_env(REPLAY_ROWS) as s:
+        out, text = s.run(web)
+        assert out == {**ALL_OK, "avenue": "login needed"}, out
+        assert s.status()["avenue"] == ("login needed", None), s.status()
+        assert "SSO replay for avenue stopped at" in text, text
+
+
+# AC68; changed AC35, AC36 — an attempt less than 30 minutes ago: no replay, no request of it, and
+# `login needed`; 30 minutes or more, or a time later than now: the replay is done
+def test_sync_replay_pause():
+    from sources import store, sync
+
+    assert sync.REPLAY_PAUSE_MIN == 30
+    for record in (NOW - 29 * 60, NOW):
+        web = replay_web()  # the Avenue and the childsmath sessions have expired
+        with sync_env(REPLAY_ROWS) as s:
+            set_replays(s.session, avenue=record, childsmath=record)
+            out, text = s.run(web)
+            assert out == {**ALL_OK, "avenue": "login needed", "childsmath": "login needed"}, (record, out)
+            assert s.status()["avenue"] == ("login needed", None), s.status()
+            assert s.status()["childsmath"] == ("login needed", None), s.status()
+            urls = web.urls()
+            assert AV_START not in urls and CHM_START not in urls, urls
+            assert not any(u.startswith(MS + "/") for u in urls), urls
+            assert urls.count(MYCOURSES) == 1 and urls.count(f"{CHM}/1bStuff/student_admin.php") == 1, urls
+            minutes = (NOW - record) // 60
+            for source in ("avenue", "childsmath"):
+                assert f"{source}: SSO replay skipped, last attempt {minutes} min ago" in text, text
+            assert store.load_replays(str(s.session)) == {"avenue": record, "childsmath": record}
+            assert_log_safe(text)
+    for record in (NOW - 30 * 60, NOW - 24 * 3600, NOW + 60):
+        web = replay_web()
+        with sync_env(REPLAY_ROWS) as s:
+            set_replays(s.session, avenue=record, childsmath=record)
+            out, text = s.run(web)
+            assert out == ALL_OK, (record, out, text)
+            assert s.sids("avenue") == expected_sids()["avenue"]
+            assert s.sids("childsmath") == expected_sids()["childsmath"]
+            urls = web.urls()
+            assert urls.count(AV_START) == 2 and urls.count(CHM_START) == 1, urls
+            assert "SSO replay skipped" not in text, text
+            assert store.load_replays(str(s.session)) == {"avenue": NOW, "childsmath": NOW}
+
+
+# AC68 across runs, AC69 — the record in $XDG_STATE_HOME/mactrack/session.json stops a replay in the
+# next run less than 30 minutes later, and allows it 30 minutes later
+def test_sync_replay_pause_across_runs():
+    import server
+    from sources.session import QutebrowserSource
+
+    with sync_env(REPLAY_ROWS) as s, env(XDG_STATE_HOME=str(s.dir / "xdg")):
+        path = s.dir / "xdg" / "mactrack" / "session.json"
+        for now, replayed in ((NOW, True), (NOW + 29 * 60, False), (NOW + 30 * 60, True)):
+            web = replay_web(childsmath_new="fake-childsmath")
+            web.routes[("GET", SAML2)] = saml_page(action="https://evil.example/acs")  # the replay stops
+            with capture_log() as log:
+                out = server.run_sync(s.db, QutebrowserSource(str(s.store)), transport=web, now=now)
+            assert out == {**ALL_OK, "avenue": "login needed"}, (now, out)
+            urls = web.urls()
+            assert (AV_START in urls) == replayed and (SAML2 in urls) == replayed, (now, urls)
+            assert ("SSO replay skipped" in log.text()) != replayed, (now, log.text())
+            last = now if replayed else NOW
+            assert session_doc(path)["replays"] == {"avenue": last}, (now, session_doc(path))
+            assert mode_of(path) == 0o600 and not s.session.exists()
+            assert_log_safe(log.text())
+
+
+# AC69 — session.json records the start time of each replay attempt: success, stop and network error,
+# also in a sync that received no cookie; a skip and a sync with no replay keep the old time
+def test_sync_records_replay_attempt():
+    admin = f"{CHM}/1bStuff/student_admin.php"
+    fpc = "fpc=fake-fpc; Path=/; Secure"
+
+    def no_cookie_success(web):  # the first childsmath run is `login needed`; the chain sets no cookie
+        calls = []
+
+        def first_admin(req):
+            calls.append(req)
+            return chm_login() if len(calls) == 1 else html_page(CHM_1B_ADMIN)
+        web.routes[("GET", CHM_CODE)] = web_reply(302, location="main_intro.php")
+        web.routes[("GET", admin)] = first_admin
+        web.routes[("GET", f"{CHM}/1zStuff/student_admin.php")] = html_page(CHM_1Z_ADMIN)
+
+    cases = {
+        "success, cookie": (lambda web: None, True),
+        "success, no cookie": (no_cookie_success, False),
+        "stop, cookie": (lambda web: web.routes.update({("GET", CHM_START): add_cookie(stop_password_page(), fpc)}), True),
+        "stop, no cookie": (lambda web: web.routes.update({("GET", CHM_START): stop_password_page()}), False),
+        "error, cookie": (lambda web: web.routes.update({("GET", CHM_START): web_reply(302, location=CHM_CODE, cookies=[fpc]),
+                                                         ("GET", CHM_CODE): net_error()}), True),
+        "error, no cookie": (lambda web: web.routes.update({("GET", CHM_START): net_error()}), False),
+    }
+    for name, (change, cookie) in cases.items():
+        web = replay_web(avenue_new="fake-avenue")  # only childsmath needs a replay
+        change(web)
+        with sync_env(REPLAY_ROWS) as s:
+            out, text = s.run(web)
+            assert web.urls().count(CHM_START) == 1, (name, web.urls())
+            doc = session_doc(s.session)
+            assert doc["replays"] == {"childsmath": NOW}, (name, doc.get("replays"))
+            assert bool(doc["cookies"]) == cookie, (name, [(c["host"], c["name"]) for c in doc["cookies"]])
+            assert mode_of(s.session) == 0o600, name
+            if name.startswith("success"):
+                assert out == ALL_OK, (name, out, text)
+            assert_log_safe(text)
+    # A skip leaves the old time, also when the sync writes received cookies.
+    web = replay_web()
+    web.routes[("GET", CM_API + "/v2/student/courses")] = add_cookie(
+        web.routes[("GET", CM_API + "/v2/student/courses")], "cm_session=fake-new-crowdmark; Path=/")
+    with sync_env(REPLAY_ROWS) as s:
+        set_replays(s.session, avenue=NOW - 60, childsmath=NOW - 10 * 60)
+        out, text = s.run(web)
+        assert AV_START not in web.urls() and CHM_START not in web.urls(), web.urls()
+        doc = session_doc(s.session)
+        assert doc["replays"] == {"avenue": NOW - 60, "childsmath": NOW - 10 * 60}, doc["replays"]
+        assert [c["value"] for c in doc["cookies"]] == ["fake-new-crowdmark"], doc["cookies"]
+    # A sync with no replay keeps the old record.
+    with sync_env() as s:
+        set_replays(s.session, avenue=NOW - 3600, childsmath=NOW - 7200)
+        out, _ = s.run(set_cookie_web())
+        assert out == ALL_OK, out
+        doc = session_doc(s.session)
+        assert doc["replays"] == {"avenue": NOW - 3600, "childsmath": NOW - 7200}, doc["replays"]
+        assert len(doc["cookies"]) == 4, doc["cookies"]
+
+
+# AC70 — the first Avenue run is `ok` with items: each replay problem keeps them; only the log records it
+def test_sync_avenue_ok_kept_on_replay_problem():
+    def ac65_network_error():
+        web = syllabus_login_web()
+        web.routes[("GET", SAML2)] = net_error()
+        return web, None, "avenue: SSO replay for avenue: network error from"
+
+    def ac65_skip():
+        return syllabus_login_web(), NOW - 5 * 60, "avenue: SSO replay skipped, last attempt 5 min ago"
+
+    def ac66_stop():
+        web = deferred_login_web()
+        web.routes[("GET", SAML2)] = saml_page(action="https://evil.example/acs")
+        return web, None, "SSO replay for avenue stopped at"
+
+    def ac66_network_error():
+        web = deferred_login_web()
+        web.routes[("GET", SAML2)] = net_error()
+        return web, None, "avenue: SSO replay for avenue: network error from"
+
+    def ac66_skip():
+        return deferred_login_web(), NOW - 60, "avenue: SSO replay skipped, last attempt 1 min ago"
+
+    for case in (ac65_network_error, ac65_skip, ac66_stop, ac66_network_error, ac66_skip):
+        web, record, problem = case()
+        with sync_env(REPLAY_ROWS) as s:
+            if record is not None:
+                set_replays(s.session, avenue=record)
+            out, text = s.run(web)
+            name = case.__name__
+            assert out == ALL_OK, (name, out, text)
+            assert s.status()["avenue"] == ("ok", None), (name, s.status())
+            assert s.sids("avenue") == expected_sids()["avenue"], name
+            urls = web.urls()
+            assert urls.count(MYCOURSES) == 1, (name, urls)
+            assert (AV_START in urls) == (record is None), (name, urls)
+            assert problem in text, (name, text)
+            if name.startswith("ac66"):
+                assert urls.count(DOC_1B03) == 1 and s.weights("MATH 1B03") is None, (name, urls)
+            expected = {"avenue": NOW} if record is None else {"avenue": record}
+            assert session_doc(s.session)["replays"] == expected, (name, session_doc(s.session)["replays"])
+            assert_log_safe(text)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
