@@ -12,6 +12,7 @@ import secrets
 import socketserver
 import sqlite3
 import sys
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -33,8 +34,10 @@ FRONTEND = "http://127.0.0.1:8001"
 MAX_BODY = 20 * 1024 * 1024  # outline PDFs are the largest bodies
 MAX_PDF_PAGES = 50  # course outlines are a few pages; bounds pypdf work on untrusted bytes
 MAX_DOCX_XML = 10 * 1024 * 1024  # uncompressed word/document.xml cap: bounds zip-bomb work on untrusted bytes
+SYNC_PERIOD_MIN = 180  # the timer syncs at start and then after each period (spec MCT-001 AC46)
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+log = logging.getLogger("mactrack")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items(
@@ -693,6 +696,13 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return
         url = urlsplit(self.path)
+        if url.path == "/api/sync":
+            # The route is not in TOKEN_ROUTES or PAGE_ROUTE, so it has no CORS (spec MCT-001 AC49).
+            if not self.token_ok():  # AC47: 401, and no sync starts
+                return
+            if not self.server.start_sync():  # AC53, AC54: another sync holds sync.lock
+                return self.send_error(409, "Conflict", "sync already running")
+            return self.json(202, {"ok": True})  # AC48: the sync runs in a thread after this answer
         m = re.fullmatch(r"/api/items(?:/(\d+)(/delete)?)?", url.path)
         if m:
             return self.post_page(m[1] and int(m[1]), bool(m[2]), data)
@@ -742,9 +752,61 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
+    timer_stop = None  # the Event that stops the timer thread of start_timer()
+
     def server_bind(self):
         # Skip HTTPServer's socket.getfqdn() reverse lookup: it stalls ~35s on this Mac.
         socketserver.TCPServer.server_bind(self)
+
+    def start_sync(self):
+        """Take the sync lock, and run self.sync() in a new thread that releases the lock at the end.
+        Give False and start no sync when another sync holds the lock, in this process or in another
+        process (spec MCT-001 AC53, AC54)."""
+        fd = take_lock(self.lock_path)
+        if fd is None:
+            return False
+        try:
+            threading.Thread(target=self.locked_sync, args=(fd,), daemon=True).start()
+        except BaseException:
+            release_lock(fd)
+            raise
+        return True
+
+    def locked_sync(self, fd):
+        try:
+            self.sync()
+        except Exception as e:
+            # Only the type of the error goes to the log, because its text can contain a secret (AC12).
+            log.error("sync failed: %s", type(e).__name__)
+        finally:
+            release_lock(fd)
+
+    def start_timer(self, period=SYNC_PERIOD_MIN * 60):
+        """Start the timer thread and give it. The thread starts a sync at once and then one after each
+        period in seconds (AC46). When another sync holds the lock, it starts no sync at that time."""
+        stop = self.timer_stop = threading.Event()
+
+        def tick():
+            while True:
+                try:
+                    if not self.start_sync():
+                        log.info("timer: sync not started, another sync runs")
+                except Exception as e:
+                    log.error("timer: sync not started: %s", type(e).__name__)
+                if stop.wait(period):
+                    return
+
+        t = threading.Thread(target=tick, name="sync-timer", daemon=True)
+        t.start()
+        return t
+
+    def stop_timer(self):
+        if self.timer_stop is not None:
+            self.timer_stop.set()
+
+    def server_close(self):
+        self.stop_timer()
+        super().server_close()
 
 
 def create_schema(db):
@@ -753,11 +815,18 @@ def create_schema(db):
     c.close()
 
 
-def make_server(addr=ADDR, db=HERE / "tracker.db", token=HERE / "token.txt", frontend=FRONTEND):
-    """Create the schema and token, return an unstarted server. Tests pass port 0 and temp paths."""
+def make_server(addr=ADDR, db=HERE / "tracker.db", token=HERE / "token.txt", frontend=FRONTEND,
+                session=None, lock=None):
+    """Create the schema and token, return an unstarted server with no timer. Tests pass port 0 and temp paths.
+
+    session and lock None give session.json and sync.lock in the state directory. srv.sync is the sync
+    that the timer and POST /api/sync start; tests replace it."""
     create_schema(db)
     srv = Server(addr, Handler)
     srv.db, srv.token, srv.frontend = str(db), ensure_token(token), frontend
+    srv.session_path = str(session) if session else sources.store.session_path()
+    srv.lock_path = str(lock) if lock else sources.store.lock_path()
+    srv.sync = lambda: run_sync(srv.db, session_path=srv.session_path)
     return srv
 
 
@@ -787,7 +856,9 @@ def main(argv=None, db=HERE / "tracker.db"):
     args = p.parse_args(argv)
     if args.sync:
         return sync_once(db)
-    make_server(db=db, frontend=os.environ.get("MACTRACK_FRONTEND", FRONTEND)).serve_forever()
+    srv = make_server(db=db, frontend=os.environ.get("MACTRACK_FRONTEND", FRONTEND))
+    srv.start_timer()  # the server listens now: a sync at once, then every SYNC_PERIOD_MIN minutes (AC46)
+    srv.serve_forever()
     return 0
 
 

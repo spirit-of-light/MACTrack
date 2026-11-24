@@ -84,10 +84,12 @@ class InProcess:
     """Run server.make_server() in a thread on a free port with a temp DB and token.
     Use for route tests: `with InProcess() as s: s.url, s.token, s.db`.
     token_text, if given, is written to token.txt before the server starts; frontend, if given,
-    replaces the default frontend origin."""
+    replaces the default frontend origin. session.json and sync.lock are in the temporary directory;
+    with state_paths=True, make_server() gives them (the state directory). sync, if given, replaces
+    srv.sync; the default fake sync does nothing. The server has no timer until a test starts it."""
 
-    def __init__(self, token_text=None, frontend=None):
-        self.token_text, self.frontend = token_text, frontend
+    def __init__(self, token_text=None, frontend=None, sync=None, state_paths=False):
+        self.token_text, self.frontend, self.sync, self.state_paths = token_text, frontend, sync, state_paths
 
     def __enter__(self):
         import server
@@ -97,7 +99,10 @@ class InProcess:
         if self.token_text is not None:
             (self.dir / "token.txt").write_text(self.token_text)
         extra = {"frontend": self.frontend} if self.frontend else {}
+        if not self.state_paths:
+            extra.update(session=self.dir / "session.json", lock=self.dir / "sync.lock")
         self.srv = server.make_server(("127.0.0.1", 0), self.db, self.dir / "token.txt", **extra)
+        self.srv.sync = self.sync or (lambda: None)
         self.token = self.srv.token
         self.port = self.srv.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"
@@ -5595,6 +5600,245 @@ def test_cli_sync_writes_no_repo_file():
         assert git_status() == before, (before, git_status())
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+# ---- Plan MCT-001 Step 12: the timer and POST /api/sync ------------------------------------------------
+
+class FakeSync:
+    """A replacement for srv.sync. It records the time.monotonic() of each call in self.calls. With
+    wait=True, it waits until self.go is set. Then it stores a status-only `ok` for each source in
+    self.db (when the test sets it), and sets self.done."""
+
+    def __init__(self, wait=False):
+        self.calls, self.db = [], None
+        self.started, self.go, self.done = threading.Event(), threading.Event(), threading.Event()
+        if not wait:
+            self.go.set()
+
+    def __call__(self):
+        import server
+
+        self.calls.append(time.monotonic())
+        self.started.set()
+        assert self.go.wait(10), "the test did not release the fake sync"
+        if self.db is not None:
+            for source in ALL_OK:
+                server.ingest(str(self.db), {"source": source, "status": "ok", "items": []})
+        self.done.set()
+
+
+def wait_until(fn, timeout=5, what="the condition"):
+    deadline = time.monotonic() + timeout
+    while not fn():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{what} did not occur in {timeout} s")
+        time.sleep(0.02)
+
+
+def lock_free(path):
+    """True when nothing holds the lock on path. The probe releases the lock at once."""
+    import server
+
+    fd = server.take_lock(path)
+    if fd is None:
+        return False
+    server.release_lock(fd)
+    return True
+
+
+def post_sync(s, headers=None, token=True):
+    """POST /api/sync. token=True sends the right X-Token, a str sends that, None sends none. Give (code, headers)."""
+    h = dict(headers or {})
+    if token is True:
+        h["X-Token"] = s.token
+    elif token is not None:
+        h["X-Token"] = token
+    return raw_request(s, "POST", "/api/sync", h, b"")
+
+
+def timer_ticks(s, period=0.05, count=3):
+    """Run the timer of s.srv with a short period until it made count attempts, then stop it. Give the
+    result of each attempt (True: a sync started)."""
+    results, real = [], s.srv.start_sync
+
+    def attempt():
+        results.append(real())
+        return results[-1]
+    with replace_attr(s.srv, "start_sync", attempt):
+        s.srv.start_timer(period)
+        try:
+            wait_until(lambda: len(results) >= count, what=f"{count} timer ticks")
+        finally:
+            s.srv.stop_timer()
+    return results
+
+
+# AC47 — POST /api/sync with no X-Token, an empty one or a wrong one: 401, and no sync starts
+def test_sync_route_token():
+    fake = FakeSync()
+    with InProcess(sync=fake) as s:
+        for token in (None, "", "wrong", s.token + "x", s.token[:-1]):
+            code, _ = post_sync(s, token=token)
+            assert code == 401, (token, code)
+        time.sleep(0.2)
+        assert fake.calls == [], fake.calls
+        assert lock_free(s.srv.lock_path), "a refused request holds the sync lock"
+        assert get_status(s) == {}, get_status(s)
+
+
+# AC48 — 202 before the sync ends; GET /api/status shows each source after the sync ends; the lock is free then
+def test_sync_route_202():
+    fake = FakeSync(wait=True)
+    with InProcess(sync=fake) as s:
+        fake.db = s.db
+        try:
+            code, _ = post_sync(s)
+            assert code == 202, code  # the fake sync waits, so this answer came before the sync ended
+            assert fake.started.wait(5), "no sync started"
+            assert not fake.done.is_set() and get_status(s) == {}, get_status(s)
+            assert not lock_free(s.srv.lock_path), "the sync runs without the lock"
+        finally:
+            fake.go.set()
+        assert fake.done.wait(5)
+        wait_until(lambda: lock_free(s.srv.lock_path), what="the release of the sync lock")
+        got = {k: v["status"] for k, v in get_status(s).items()}
+        assert got == ALL_OK, got
+        assert len(fake.calls) == 1, fake.calls
+
+
+# AC53 — while a sync runs: POST /api/sync gets 409, a timer tick starts no sync, and the first sync continues
+def test_sync_route_busy():
+    fake = FakeSync(wait=True)
+    with InProcess(sync=fake) as s:
+        fake.db = s.db
+        try:
+            assert post_sync(s)[0] == 202
+            assert fake.started.wait(5)
+            for _ in range(2):
+                assert post_sync(s)[0] == 409
+            ticks = timer_ticks(s)
+            assert not any(ticks), ticks
+            assert len(fake.calls) == 1, fake.calls
+        finally:
+            fake.go.set()
+        assert fake.done.wait(5), "the first sync did not continue"
+        assert {k: v["status"] for k, v in get_status(s).items()} == ALL_OK
+        wait_until(lambda: lock_free(s.srv.lock_path), what="the release of the sync lock")
+        time.sleep(0.2)
+        assert len(fake.calls) == 1, "the stopped timer started a sync"
+        assert post_sync(s)[0] == 202, "no sync started after the first sync ended"
+        wait_until(lambda: len(fake.calls) == 2, what="the second sync")
+
+
+# AC54 server part — another process holds sync.lock in the state directory: 409, and the timer starts no sync
+def test_sync_route_lock_other_process():
+    import signal
+
+    fake = FakeSync()
+    d = Path(tempfile.mkdtemp())
+    child = None
+    try:
+        with env(XDG_STATE_HOME=str(d / "state")), InProcess(sync=fake, state_paths=True) as s:
+            state = d / "state" / "mactrack"
+            assert (s.srv.lock_path, s.srv.session_path) == (str(state / "sync.lock"), str(state / "session.json"))
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import sys, time, server\n"
+                                       "print(server.take_lock(sys.argv[1]) is not None, flush=True)\n"
+                                       "time.sleep(60)\n", s.srv.lock_path],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            assert child.stdout.readline().strip() == "True", child.stderr.read()
+            assert post_sync(s)[0] == 409
+            ticks = timer_ticks(s)
+            assert not any(ticks), ticks
+            assert fake.calls == [], fake.calls
+            child.send_signal(signal.SIGKILL)
+            child.wait(5)
+            assert post_sync(s)[0] == 202, "no sync started after the other process ended"
+            assert fake.done.wait(5) and len(fake.calls) == 1, fake.calls
+    finally:
+        if child is not None:
+            if child.poll() is None:
+                child.kill()
+                child.wait(5)
+            child.stdout.close()
+            child.stderr.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# AC49 — /api/sync has no CORS: each preflight is refused, and no answer has an Access-Control-* header
+def test_sync_route_no_cors():
+    fake = FakeSync(wait=True)
+    with InProcess(sync=fake) as s:
+        try:
+            for origin in (FRONTEND, EXT_ORIGIN):
+                for pre in (PAGE_PREFLIGHT, PREFLIGHT):
+                    code, h = raw_request(s, "OPTIONS", "/api/sync", {"Origin": origin, **pre})
+                    assert code >= 400 and not acao_headers(h), (origin, code, dict(h))
+            code, h = post_sync(s, {"Origin": FRONTEND, "Content-Type": "application/json"})
+            assert code == 202 and not acao_headers(h), (code, dict(h))
+            assert fake.started.wait(5)
+            for origin in (FRONTEND, EXT_ORIGIN):
+                code, h = post_sync(s, {"Origin": origin})
+                assert code == 409 and not acao_headers(h), (origin, code, dict(h))
+                code, h = post_sync(s, {"Origin": origin}, token=None)
+                assert code == 401 and not acao_headers(h), (origin, code, dict(h))
+        finally:
+            fake.go.set()
+        assert fake.done.wait(5) and len(fake.calls) == 1, fake.calls
+
+
+# AC46 — the period is 180 minutes; the timer syncs at once and then after each period; main() starts it
+def test_timer_period():
+    import inspect
+
+    import server
+
+    assert server.SYNC_PERIOD_MIN == 180
+    assert inspect.signature(server.Server.start_timer).parameters["period"].default == 180 * 60
+    fake = FakeSync()
+    with InProcess(sync=fake) as s:
+        t0 = time.monotonic()
+        s.srv.start_timer(0.5)
+        wait_until(lambda: len(fake.calls) >= 2, what="two timer syncs")
+        s.srv.stop_timer()
+        assert fake.calls[0] - t0 < 0.25, fake.calls[0] - t0
+        assert 0.45 <= fake.calls[1] - fake.calls[0] < 1.0, fake.calls[1] - fake.calls[0]
+        time.sleep(0.8)
+        assert len(fake.calls) == 2, "the stopped timer started a sync"
+
+    # main() without --sync starts the timer before it serves.
+    order = []
+
+    class Srv:
+        def start_timer(self, *a, **kw):
+            order.append(("start_timer", a, kw))
+
+        def serve_forever(self):
+            order.append(("serve_forever", (), {}))
+
+    d = Path(tempfile.mkdtemp())
+    try:
+        with replace_attr(server, "make_server", lambda *a, **kw: Srv()):
+            assert server.main([], db=d / "tracker.db") == 0
+        assert order == [("start_timer", (), {}), ("serve_forever", (), {})], order
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# AC46 with Running — `python server.py` syncs at start; the cookie store is absent, so each source is `error`
+def test_server_start_syncs():
+    def status():
+        with urllib.request.urlopen("http://127.0.0.1:8000/api/status", timeout=2) as r:
+            return json.loads(r.read())
+
+    with Running() as s:
+        wait_until(lambda: len(status()) == 3, timeout=10, what="the start sync")
+        got = status()
+        assert {k: v["status"] for k, v in got.items()} == {k: "error" for k in ALL_OK}, got
+        for v in got.values():
+            assert "browser cookie store" in v["error"], got
+        assert (Path(s.env["XDG_STATE_HOME"]) / "mactrack" / "sync.lock").is_file()
 
 
 if __name__ == "__main__":
