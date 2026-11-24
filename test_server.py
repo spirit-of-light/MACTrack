@@ -3693,6 +3693,258 @@ def test_client_urllib_transport():
     assert "?" not in str(e) and "fake-c" not in str(e), str(e)
 
 
+# ---- Spec MCT-001 Step 6: the Crowdmark and childsmath fetchers -----------------------------------
+# All replies come from FakeWeb. No test sends a request to a site (AC60).
+
+CM_API = "https://app.crowdmark.com/api"
+CHM = "https://www.childsmath.ca/childsa/forms"
+JSON_API = "application/vnd.api+json; charset=utf-8"
+
+
+def json_reply(doc):
+    return web_reply(200, ctype=JSON_API, body=json.dumps(doc))
+
+
+def html_page(lines=(), hrefs=()):
+    """A synthetic HTML page: each text line in its own <p>, then one <a> for each href."""
+    import html as htmllib
+
+    body = "".join(f"<p>{htmllib.escape(l)}</p>" for l in lines)
+    body += "".join(f'<a href="{htmllib.escape(h)}">link</a>' for h in hrefs)
+    return web_reply(200, ctype="text/html; charset=utf-8",
+                     body=f"<html><head><title>childsmath</title></head><body>{body}</body></html>")
+
+
+def site_cookie(host, name, value):
+    from sources.session import Cookie
+
+    assert value.startswith("fake-"), value
+    return Cookie(host=host, name=name, value=value, path="/", secure=True, expires=None, updated=QB_UPDATED)
+
+
+class capture_log:
+    """Collect the records of the "mactrack" logger in self.records while the block runs."""
+
+    def __enter__(self):
+        import logging
+
+        self.records, self.logger = [], logging.getLogger("mactrack")
+        self.handler = logging.Handler()
+        self.handler.emit = self.records.append
+        self.logger.addHandler(self.handler)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self.handler)
+
+    def text(self):
+        return "\n".join(r.getMessage() for r in self.records)
+
+
+CM_COURSES = {"data": [{"id": "c1", "type": "courses", "attributes": {"name": "MATH 1ZA3 Fall 2026"}},
+                       {"id": "c 2/x", "type": "courses", "attributes": {}}]}
+CM_C2_ASSIGNMENTS = {
+    "data": [{"id": 7, "attributes": {"due": "2026-11-01T03:59:00Z", "submitted-at": None,
+                                      "marks-sent-at": "2026-11-05T15:00:00Z"},
+              "relationships": {"exam-master": {"data": {"id": "em7"}}}}],
+    "included": [{"id": "em7", "attributes": {"title": "Quiz 7", "total-points": "10"}}],
+}
+CM_C2_RESULTS = {"data": {"id": "7", "attributes": {"total-after-penalty": "8.5"}}}
+
+
+def crowdmark_web(**replace):
+    """The five Crowdmark answers of CM_COURSES; replace maps an API path to another reply."""
+    routes = {
+        "/v2/student/courses": json_reply(CM_COURSES),
+        "/v2/student/assignments?filter[course]=c1": json_reply(PY_CM_ASSIGNMENTS),
+        "/v1/student/results/a1": json_reply(PY_CM_RESULTS["a1"]),
+        "/v2/student/assignments?filter[course]=c%202%2Fx": json_reply(CM_C2_ASSIGNMENTS),
+        "/v1/student/results/7": json_reply(CM_C2_RESULTS),
+    }
+    routes.update(replace)
+    return FakeWeb({("GET", CM_API + k): v for k, v in routes.items()})
+
+
+# AC29 — the Crowdmark fetcher reads courses, assignments and the results of marked assignments
+def test_fetch_crowdmark():
+    from sources import crowdmark, parse
+    from sources.client import Client
+
+    web = crowdmark_web()
+    out = crowdmark.fetch(Client([site_cookie("app.crowdmark.com", "cm_session", "fake-crowdmark")], transport=web))
+    assert list(out) == ["items"], out
+    assert web.urls() == [  # a2 and a3 have no marks sent, so their results are not read
+        CM_API + "/v2/student/courses",
+        CM_API + "/v2/student/assignments?filter[course]=c1",
+        CM_API + "/v1/student/results/a1",
+        CM_API + "/v2/student/assignments?filter[course]=c%202%2Fx",  # as encodeURIComponent() encodes it
+        CM_API + "/v1/student/results/7",
+    ], web.urls()
+    assert {r.method for r in web.requests} == {"GET"}
+    assert all(r.headers.get("Cookie") == "cm_session=fake-crowdmark" for r in web.requests)
+    c1 = [{**i, "course": "MATH 1ZA3 Fall 2026"} for i in parse.crowdmark_items(PY_CM_ASSIGNMENTS, PY_CM_RESULTS)]
+    assert out["items"][:3] == c1, out["items"]
+    by = py_by_sid(out["items"])
+    assert by["assignment:a1"] == {"source_id": "assignment:a1", "title": "Assignment 3", "due": "2026-10-09T03:59:00Z",
+                                   "done": True, "mark": 19, "out_of": 24, "course": "MATH 1ZA3 Fall 2026"}
+    assert by["assignment:a3"]["done"] is False and by["assignment:a3"]["mark"] is None, by["assignment:a3"]
+    # A course with no name: {...i, course: undefined} of JavaScript gives no course key in the JSON.
+    assert by["assignment:7"] == {"source_id": "assignment:7", "title": "Quiz 7", "due": "2026-11-01T03:59:00Z",
+                                  "done": False, "mark": 8.5, "out_of": 10}, by["assignment:7"]
+    assert len(out["items"]) == 4
+
+
+# AC32 — Crowdmark: an HTML answer, a 401 or a sign-in redirect is `login needed`; another error fails the source
+def test_fetch_crowdmark_html_is_login():
+    from sources import crowdmark
+    from sources.client import Client, FetchError, LoginNeeded
+
+    cases = [
+        {"/v2/student/courses": web_reply(200, ctype="text/html", body="<html><body>Sign in</body></html>")},
+        {"/v2/student/assignments?filter[course]=c1": web_reply(401, ctype="application/json", body="{}")},
+        {"/v1/student/results/a1": web_reply(302, location="https://app.crowdmark.com/sign-in")},
+    ]
+    for replace in cases:
+        web = crowdmark_web(**replace)
+        web.routes[("GET", "https://app.crowdmark.com/sign-in")] = web_reply(200, ctype="text/html", body="<form>")
+        e = client_error(lambda: crowdmark.fetch(Client(transport=web)), LoginNeeded)
+        assert e.url == CM_API + next(iter(replace)).partition("?")[0], (e.url, replace)  # AC13: no query
+    web = crowdmark_web(**{"/v1/student/results/7": web_reply(500, ctype="application/json", body="{}")})
+    e = client_error(lambda: crowdmark.fetch(Client(transport=web)), FetchError)
+    assert str(e) == "500 from https://app.crowdmark.com/api/v1/student/results/7", str(e)
+
+
+CHM_1B_ADMIN = ["Student Admin Page", "Log Out", "Your Courses:", PY_COURSE, *PY_ADMIN_LINES[1:]]
+CHM_1Z_COURSE = "Math 1ZA3 F26"
+CHM_1Z_ADMIN = ["Student Admin Page", "Log Out", "Your Courses:", CHM_1Z_COURSE,
+                "Assignment #1", "(Due date: 11:59pm on Friday September 25)", "2/6",
+                "Assignment #2", "(Due date: 11:59pm on Friday October 9)", "0/6"]
+CHM_1Z_MARKS = ["Marks", "Assignment #1:", "5/6", "Test #1 Mark:", "Marks for the class not posted yet."]
+CHM_1B_LINKS = ["https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1B03",
+                "https://mcmaster.simplesyllabusca.com/en-US/doc/zz99abc/Fall-2026-MATH-1B03#grading",
+                "marks.php", "mailto:someone@mcmaster.ca"]
+CHM_1Z_LINKS = ["/childsa/forms/1zStuff/student_admin.php",
+                "https://mcmaster.simplesyllabusca.com/en-US/doc/yy11def/Fall-2026-MATH-1ZA3"]
+
+
+def childsmath_web(**replace):
+    """The six GET pages of the two areas; replace maps "<area>/<page>" to another reply."""
+    pages = {
+        "1bStuff/student_admin.php": html_page(CHM_1B_ADMIN),
+        "1bStuff/marks.php": html_page(PY_MARKS_LINES),
+        "1bStuff/announce.php": html_page(["Announcements", "The course outline is in Simple Syllabus."], CHM_1B_LINKS),
+        "1zStuff/student_admin.php": html_page(CHM_1Z_ADMIN),
+        "1zStuff/marks.php": html_page(CHM_1Z_MARKS),
+        "1zStuff/announce.php": html_page(["Announcements"], CHM_1Z_LINKS),
+    }
+    pages.update(replace)
+    return FakeWeb({("GET", f"{CHM}/{k}"): v for k, v in pages.items()})
+
+
+def chm_expected(admin, marks, label):
+    from sources import parse
+
+    return parse.apply_marks(parse.childsmath_items(admin, label), parse.parse_marks(marks), label)
+
+
+# AC28 — childsmath: items and Simple Syllabus doc codes for both areas, GET requests only
+def test_fetch_childsmath():
+    from sources import childsmath
+    from sources.client import Client
+
+    web = childsmath_web()
+    with capture_log() as log:
+        out = childsmath.fetch(Client([site_cookie("www.childsmath.ca", "PHPSESSID", "fake-childsmath")], transport=web))
+    assert log.records == [], log.text()
+    assert web.urls() == [f"{CHM}/{a}/{p}" for a in ("1bStuff", "1zStuff")
+                          for p in ("student_admin.php", "marks.php", "announce.php")], web.urls()
+    assert [r.method for r in web.requests] == ["GET"] * 6  # spec 0001 AC78: the marks form is never sent
+    assert all(r.body is None for r in web.requests)
+    assert all(r.headers.get("Cookie") == "PHPSESSID=fake-childsmath" for r in web.requests)
+    # The doc codes of the announcements pages, one for each code. The fetcher does not read the docs.
+    assert out["syllabus_docs"] == [{"course": PY_COURSE, "code": "zz99abc"},
+                                    {"course": CHM_1Z_COURSE, "code": "yy11def"}], out["syllabus_docs"]
+    expected = (chm_expected(CHM_1B_ADMIN, PY_MARKS_LINES, PY_COURSE)
+                + chm_expected(CHM_1Z_ADMIN, CHM_1Z_MARKS, CHM_1Z_COURSE))
+    assert out["items"] == expected, out["items"]
+    by = py_by_sid(out["items"])
+    assert len(by) == len(out["items"]) == 9, sorted(by)
+    a1 = by["Math 1B03 F26:Assignment #1"]
+    assert (a1["mark"], a1["out_of"], a1["closed"], a1["done"]) == (7, 8, True, True), a1
+    assert by["Math 1B03 F26:Test #1"] == {"source_id": "Math 1B03 F26:Test #1", "course": PY_COURSE,
+                                           "title": "Test #1", "kind": "test", "mark": 31, "out_of": 40}
+    assert by["Math 1ZA3 F26:Assignment #1"] == {
+        "source_id": "Math 1ZA3 F26:Assignment #1", "course": CHM_1Z_COURSE, "title": "Assignment #1",
+        "due": "2026-09-25T23:59", "progress": "2/6", "mark": 5, "out_of": 6}, by["Math 1ZA3 F26:Assignment #1"]
+    assert by["Math 1ZA3 F26:Test #1"] == {"source_id": "Math 1ZA3 F26:Test #1", "course": CHM_1Z_COURSE,
+                                           "title": "Test #1", "kind": "test"}  # not posted: no mark
+
+
+# AC32 — childsmath: the login page (HTTP 200) or a log-in redirect fails the source
+def test_fetch_childsmath_login_page():
+    from sources import childsmath
+    from sources.client import Client, LoginNeeded
+
+    web = childsmath_web(**{"1bStuff/student_admin.php": html_page(PY_CM_LOGIN_PAGE)})
+    e = client_error(lambda: childsmath.fetch(Client(transport=web)), LoginNeeded)
+    assert e.url == f"{CHM}/1bStuff/student_admin.php", e.url
+    assert web.urls() == [f"{CHM}/1bStuff/student_admin.php"], web.urls()  # the other area is not read
+    # The first area fails with another error. The log-in redirect of the second area still fails the source.
+    web = childsmath_web(**{"1bStuff/student_admin.php": web_reply(404, ctype="text/html", body="no"),
+                            "1zStuff/marks.php": web_reply(302, location="https://www.childsmath.ca/log-in.php?code=fake-c")})
+    web.routes[("GET", "https://www.childsmath.ca/log-in.php?code=fake-c")] = html_page(PY_CM_LOGIN_PAGE)
+    with capture_log():
+        e = client_error(lambda: childsmath.fetch(Client(transport=web)), LoginNeeded)
+    assert e.url == f"{CHM}/1zStuff/marks.php" and "fake-" not in str(e), str(e)
+
+
+# One area fails and is skipped; the other area gives items. No area read is an error of the source.
+def test_fetch_childsmath_one_area():
+    from sources import childsmath
+    from sources.client import Client
+
+    # The student is not in 1bStuff (404). The announcements page of 1zStuff is a log-in redirect with
+    # a code in its query. As the .catch() of background.js, this costs only the doc codes.
+    web = childsmath_web(**{"1bStuff/student_admin.php": web_reply(404, ctype="text/html", body="no"),
+                            "1zStuff/announce.php": web_reply(302, location="https://www.childsmath.ca/login.php?code=fake-c")})
+    web.routes[("GET", "https://www.childsmath.ca/login.php?code=fake-c")] = html_page(PY_CM_LOGIN_PAGE)
+    with capture_log() as log:
+        out = childsmath.fetch(Client(transport=web))
+    assert out == {"items": chm_expected(CHM_1Z_ADMIN, CHM_1Z_MARKS, CHM_1Z_COURSE), "syllabus_docs": []}, out
+    assert f"{CHM}/1bStuff/marks.php" not in web.urls()
+    text = log.text()
+    assert f"skipped childsmath 1bStuff: 404 from {CHM}/1bStuff/student_admin.php" in text, text
+    assert f"childsmath 1zStuff announcements: login needed: {CHM}/1zStuff/announce.php" in text, text
+    assert "?" not in text and "fake-" not in text, text
+    # An area with no course label is skipped too.
+    no_label = ["Student Admin Page", "Log Out", "Your Courses:", *PY_ADMIN_LINES[1:]]
+    web = childsmath_web(**{"1zStuff/student_admin.php": html_page(no_label)})
+    with capture_log() as log:
+        out = childsmath.fetch(Client(transport=web))
+    assert out["items"] == chm_expected(CHM_1B_ADMIN, PY_MARKS_LINES, PY_COURSE), out["items"]
+    assert out["syllabus_docs"] == [{"course": PY_COURSE, "code": "zz99abc"}], out["syllabus_docs"]
+    assert "skipped childsmath 1zStuff: ValueError" in log.text(), log.text()
+    # No area read: the source fails.
+    web = childsmath_web(**{"1bStuff/student_admin.php": web_reply(404, ctype="text/html", body="no"),
+                            "1zStuff/marks.php": web_reply(500, ctype="text/html", body="no")})
+    with capture_log():
+        try:
+            childsmath.fetch(Client(transport=web))
+        except childsmath.NoArea as e:
+            assert str(e) == "no childsmath course area could be read", str(e)
+        else:
+            raise AssertionError("no NoArea error")
+
+
+# AC34 — no MyLab or Pearson fetcher in sources/ (a guard, not a red test)
+def test_sources_no_mylab():
+    files = sorted((ROOT / "sources").glob("*.py"))
+    assert files, "no sources/*.py"
+    for f in files:
+        text = f.read_text().lower()
+        assert "mylab" not in text and "pearson" not in text, f.name
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
