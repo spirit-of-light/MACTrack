@@ -7051,6 +7051,220 @@ def test_fm_update_same_value():
     assert fm.update(text, set={"status": "open"}) == text.replace('status: "done"', "status: open")
 
 
+# ---- Spec MCT-003 Step 4: the configuration, the zn marker, the file names and the snapshot path ----
+
+class no_fs_access:
+    """Record each os call that reads or makes a file or folder while the block runs."""
+
+    NAMES = ("stat", "lstat", "open", "scandir", "listdir", "mkdir", "makedirs", "replace", "rename")
+
+    def __enter__(self):
+        self.parts = [record_calls(n) for n in self.NAMES]
+        for p in self.parts:
+            p.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        for p in reversed(self.parts):
+            p.__exit__(*exc)
+
+    def calls(self):
+        return {p.name: p.calls for p in self.parts if p.calls}
+
+
+# MCT-003 AC42 configuration part — the default bridge folder is MACTrack, MACTRACK_VAULT_FOLDER
+# replaces it; AC43 configuration part — no vault gives the reason and no file access
+def test_bridge_config_env():
+    from sources import zennotes as zn
+
+    with vault_env() as v:
+        cfg, why = zn.config()
+        assert why is None, why
+        assert cfg.vault == os.path.realpath(v.vault) and cfg.folder == ("MACTrack",), cfg
+        assert cfg.bridge == os.path.join(os.path.realpath(v.vault), "MACTrack") and cfg.readback is True, cfg
+        assert list(v.vault.iterdir()) == [], "config() made a file or a folder in the vault"
+    for value, parts in (("School/Notes", ("School", "Notes")), ("MACTrack/", ("MACTrack",)),
+                         ("./a//b", ("a", "b")), ("a..b", ("a..b",)), ("Lab #1", ("Lab #1",))):
+        with vault_env(folder=value) as v:
+            cfg, why = zn.config()
+            assert why is None and cfg.folder == parts, (value, cfg, why)
+            assert cfg.bridge == os.path.join(os.path.realpath(v.vault), *parts), cfg
+    for value in (None, ""):
+        with env(MACTRACK_VAULT=value, MACTRACK_VAULT_FOLDER="../fake-x"), no_fs_access() as fs:
+            assert zn.config() == (None, zn.NO_VAULT), value
+        assert fs.calls() == {}, fs.calls()
+        assert "not set" in zn.NO_VAULT and "\n" not in zn.NO_VAULT
+    # A relative vault path is refused, so the bridge never writes below the working directory.
+    with env(MACTRACK_VAULT="fake-vault"), no_fs_access() as fs:
+        assert zn.config() == (None, zn.VAULT_NOT_ABSOLUTE)
+    assert fs.calls() == {}, fs.calls()
+
+
+# MCT-003 AC113 configuration part — a vault path through a symbolic link gives the real path
+def test_bridge_config_realpath():
+    from sources import zennotes as zn
+
+    base = Path(tempfile.mkdtemp(prefix="realpath-", dir=TEST_HOME))
+    (base / "real" / "sub").mkdir(parents=True)
+    (base / "link").symlink_to(base / "real", target_is_directory=True)
+    real = os.path.realpath(base / "real")
+    for given, expected in ((base / "link", real), (base / "link" / "sub", os.path.join(real, "sub"))):
+        with vault_env(vault=given, folder="Bridge"):
+            cfg, why = zn.config()
+            assert why is None and cfg.vault == expected, (given, cfg, why)
+            assert "link" not in Path(cfg.vault).parts and not os.path.islink(cfg.vault), cfg.vault
+            assert cfg.bridge == os.path.join(expected, "Bridge"), cfg.bridge
+
+
+# MCT-003 AC96 configuration part — MACTRACK_VAULT_READBACK=0 turns the read-back off, each other
+# value and no value keep it on
+def test_bridge_readback_flag():
+    from sources import zennotes as zn
+
+    for value, on in ((None, True), ("1", True), ("no", True), ("false", True), ("", True),
+                      (" 0", True), ("0", False)):
+        with vault_env(), env(MACTRACK_VAULT_READBACK=value):
+            cfg, why = zn.config()
+            assert why is None and cfg.readback is on, (value, cfg, why)
+
+
+# MCT-003 AC17, AC50 message part — an absolute, empty or `..` bridge folder value is refused, with a
+# reason of one line that has no part of the value, and config() makes no file
+def test_bridge_folder_value_refused():
+    from sources import zennotes as zn
+
+    bad = ("/fake-abs", "../fake-x", "a/../../fake-x", "", "..", "fake-a/..", ".", "./", "/", "fake\0x")
+    for value in bad:
+        try:
+            zn.check_folder(value)
+            raise RuntimeError(f"check_folder() took {value!r}")
+        except ValueError as e:
+            assert str(e) == zn.BAD_FOLDER, (value, e)
+        if "\0" in value:
+            continue  # the environment cannot hold a NUL character
+        with vault_env(folder=value) as v:
+            assert zn.config() == (None, zn.BAD_FOLDER), value
+            assert list(v.vault.iterdir()) == [] and sorted(v.vault.parent.iterdir()) == sorted([v.vault, v.config]), value
+    assert "\n" not in zn.BAD_FOLDER and "fake" not in zn.BAD_FOLDER and "MACTRACK_VAULT_FOLDER" in zn.BAD_FOLDER
+    assert zn.check_folder("MACTrack") == ("MACTrack",)
+
+
+# MCT-003 AC3 setting part — the zn setting task_note_marker, as zn LoadPrefs() reads it
+def test_zn_marker_setting():
+    from sources import zennotes as zn
+
+    for marker, expected in (("page-type", "page-type"), ("tag", "tag"), (" Page-Type ", "page-type"),
+                             ("other", "tag"), ("", "tag")):
+        with vault_env(marker=marker):
+            assert zn.zn_marker() == expected, (marker, zn.zn_marker())
+    with vault_env() as v:
+        assert not (v.config / "config.toml").exists()
+        assert zn.zn_marker() == "tag", "no file"
+        toml = v.config / "config.toml"
+        for text in (b"", b"[editor]\ntab_size = 4\n", b"[terminal]\nmath = \"typst\"\n",
+                     b"[terminal\ntask_note_marker = \"page-type\"\n", b"terminal = 1\n",
+                     b"[terminal]\ntask_note_marker = 1\n", b"[terminal]\ntask_note_marker = [\"page-type\"]\n",
+                     b"[terminal]\ntask_note_marker = \"page-type\xff\"\n", b"task_note_marker = \"page-type\"\n"):
+            toml.write_bytes(text)
+            assert zn.zn_marker() == "tag", text
+        toml.unlink()
+        toml.mkdir()
+        assert zn.zn_marker() == "tag", "config.toml is a folder"
+    # The zn order of the folders: ZENNOTES_CONFIG_DIR, then XDG_CONFIG_HOME/zennotes, then
+    # ~/.config/zennotes. HOME is a folder below TEST_HOME, so no real zn configuration is read.
+    base = Path(tempfile.mkdtemp(prefix="zn-dirs-", dir=TEST_HOME))
+    for sub in ("explicit", "xdg/zennotes", "home/.config/zennotes"):
+        (base / sub).mkdir(parents=True)
+    (base / "explicit" / "config.toml").write_text('[terminal]\ntask_note_marker = "page-type"\n')
+    (base / "xdg" / "zennotes" / "config.toml").write_text('[terminal]\ntask_note_marker = "page-type"\n')
+    (base / "home" / ".config" / "zennotes" / "config.toml").write_text('[terminal]\ntask_note_marker = "page-type"\n')
+    cases = (({"ZENNOTES_CONFIG_DIR": str(base / "explicit")}, base / "explicit"),
+             ({"ZENNOTES_CONFIG_DIR": " ", "XDG_CONFIG_HOME": str(base / "xdg")}, base / "xdg" / "zennotes"),
+             ({"ZENNOTES_CONFIG_DIR": None, "XDG_CONFIG_HOME": str(base / "xdg")}, base / "xdg" / "zennotes"),
+             ({"ZENNOTES_CONFIG_DIR": None, "XDG_CONFIG_HOME": None}, base / "home" / ".config" / "zennotes"))
+    for values, folder in cases:
+        with env(**{"HOME": str(base / "home"), "XDG_CONFIG_HOME": None, **values}):
+            assert zn.zn_config_dir() == str(folder), (values, zn.zn_config_dir())
+            assert zn.zn_marker() == "page-type", values
+    with env(HOME=str(base / "absent"), ZENNOTES_CONFIG_DIR=None, XDG_CONFIG_HOME=None):
+        assert zn.zn_marker() == "tag"
+
+
+# MCT-003 AC62, AC15 name part — a file name keeps letters, digits, spaces and -_.,()&'; each other
+# character becomes `-`; no dot at the start; 100 characters; an empty name is item-<id>
+def test_bridge_file_names():
+    from sources import zennotes as zn
+
+    cases = {
+        "Lab 1: Intro/Setup": "Lab 1- Intro-Setup",
+        "a\\b": "a-b",
+        "../../etc/passwd": "-..-etc-passwd",
+        "..\\..\\x": "-..-x",
+        "Lab #3": "Lab -3",
+        "...hidden": "hidden",
+        ". .x": "x",
+        "  Quiz 2  ": "Quiz 2",
+        "Quiz-2_b.(v1), A&B's": "Quiz-2_b.(v1), A&B's",
+        "Cafe\u0301 \u00e9t\u00e9": "Caf\u00e9 \u00e9t\u00e9",
+        "\u6f22\u5b57 3": "\u6f22\u5b57 3",
+        "tab\there\nx\x00y": "tab-here-x-y",
+        "\U0001f642 x": "- x",
+        "a\u00a0b\u2028c": "a-b-c",
+        "x\u00b2 \u0663": "x- \u0663",
+        "[[Note]] *a* `b` <c> | d? \"e\" ~f": "--Note-- -a- -b- -c- - d- -e- -f",
+        "x" * 150: "x" * 100,
+        " " + "y" * 100 + "z": "y" * 100,
+    }
+    for title, expected in cases.items():
+        name = zn.file_name(title, 7)
+        assert name == expected, (title, name, expected)
+    for title in ("", None, "...", "  ", ". . .", " ."):
+        assert zn.file_name(title, 42) == "item-42", (title, zn.file_name(title, 42))
+    for title in list(cases) + ["..", ".", "/", "\\", "a/../../b", "../" * 40]:
+        name = zn.file_name(title, 9)
+        assert name and "/" not in name and "\\" not in name and "#" not in name and "\0" not in name, (title, name)
+        assert not name.startswith(".") and name not in (".", "..") and len(name) <= zn.NAME_CHARS, (title, name)
+        path = os.path.normpath(os.path.join("Bridge", "Course", name + ".md"))
+        assert os.path.dirname(path) == os.path.join("Bridge", "Course"), (title, path)
+
+
+# MCT-003 AC102 — a file name has at most 200 bytes in UTF-8, cut at a character boundary, so a
+# note with ` (N).md` can be written
+def test_bridge_file_name_bytes():
+    from sources import zennotes as zn
+
+    folder = Path(tempfile.mkdtemp(prefix="names-", dir=TEST_HOME))
+    cases = (("\u6f22" * 100, "\u6f22" * 66),             # 3 bytes each: 198 bytes
+             ("\U00020000" * 100, "\U00020000" * 50),     # 4 bytes each: 200 bytes
+             ("a" + "\U00020000" * 100, "a" + "\U00020000" * 49),
+             ("ab" + "\u6f22" * 100, "ab" + "\u6f22" * 66),
+             ("\u00e9" * 100, "\u00e9" * 100),            # 2 bytes each: 200 bytes, no cut
+             ("\u6f22" * 66 + "  x", "\u6f22" * 66))      # the spaces at the end after the cut go away
+    for title, expected in cases:
+        name = zn.file_name(title, 3)
+        assert name == expected, (len(name), len(expected), len(name.encode()))
+        data = name.encode("utf-8")
+        assert len(data) <= zn.NAME_BYTES and data.decode("utf-8") == name, len(data)
+        (folder / f"{name} (99).md").write_text("x")
+    assert sorted(p.name for p in folder.iterdir()) == sorted({f"{e} (99).md" for _, e in cases})
+
+
+# MCT-003 plan decision 3 — zennotes.json is in the state directory below XDG_STATE_HOME, not in
+# the repository, and bridge_path() makes no file
+def test_store_bridge_path():
+    from sources import store
+
+    state = TEST_HOME / "bridge-state"
+    with env(XDG_STATE_HOME=str(state)):
+        path = store.bridge_path()
+        assert path == str(state / "mactrack" / "zennotes.json"), path
+        assert (state / "mactrack").is_dir() and not os.path.exists(path), path
+        assert os.path.dirname(path) == store.state_dir() and os.path.dirname(path) == os.path.dirname(store.lock_path())
+    assert Path(store.bridge_path()).is_relative_to(TEST_HOME), store.bridge_path()
+    assert not Path(store.bridge_path()).resolve().is_relative_to(ROOT), store.bridge_path()
+
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

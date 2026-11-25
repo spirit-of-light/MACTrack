@@ -2,7 +2,7 @@
 
 The state directory is $XDG_STATE_HOME/mactrack when XDG_STATE_HOME is set and absolute, else
 ~/.local/state/mactrack (spec MCT-001 AC14, AC63). It is outside the repository (AC19). Only the
-functions here make the paths of session.json and sync.lock.
+functions here make the paths of session.json, sync.lock and zennotes.json.
 
 session.json holds the cookies that a sync received, each with the time at which the backend
 received it (AC16, AC61). In this module, the `updated` field of a Cookie from session.json is that
@@ -23,6 +23,7 @@ from .session import Cookie
 STATE_NAME = "mactrack"
 SESSION_FILE = "session.json"
 LOCK_FILE = "sync.lock"
+BRIDGE_FILE = "zennotes.json"  # the snapshot of the ZenNotes bridge (spec MCT-003, plan decision 3)
 TEMP_PREFIX = ".session.json."
 VERSION = 1
 REPLAY_SOURCES = ("avenue", "childsmath")  # the sources with a replay time in session.json (AC68, AC69)
@@ -53,6 +54,12 @@ def session_path():
 def lock_path():
     """Give the path of sync.lock in the state directory. This does not make the file."""
     return os.path.join(state_dir(), LOCK_FILE)
+
+
+def bridge_path():
+    """Give the path of zennotes.json, the snapshot of the ZenNotes bridge, in the state directory.
+    This does not make the file."""
+    return os.path.join(state_dir(), BRIDGE_FILE)
 
 
 def expired(cookie, now):
