@@ -30,22 +30,29 @@ https URL of a known host, or that has a secret word in its query or fragment. i
 the `info` lines of a course into one fenced code block between two MACTrack markers, so zn finds no
 task, event, tag or link in them.
 
+The snapshot (AC88, AC90, AC106, AC107, plan decision 3): load_snapshot() reads zennotes.json in
+the state directory and gives one of the states `ok`, `absent`, `bad` and `foreign`. save_snapshot()
+writes it with `version` 1 and mode 0600, through a temporary file and a rename. push_mt() keeps the
+current MACTrack value and up to two earlier values of each shared key.
+
 This module does not import server.py, and uses the standard library only (MCT-001 AC1).
 A reason from config() contains no value of a variable, so a log line with it shows no path.
 """
 import errno
+import json
 import logging
 import os
 import re
 import secrets
 import stat
+import tempfile
 import tomllib
 import unicodedata
 from collections import namedtuple
 from datetime import date, datetime
 from urllib.parse import urlsplit
 
-from . import HOSTS
+from . import HOSTS, store
 from .frontmatter import SPACES, clean, has_page_type, has_task_tag, read
 
 DEFAULT_FOLDER = "MACTrack"
@@ -721,3 +728,108 @@ def info_block(body, info):
     tail = end_row[len(end_row.rstrip("\n").rstrip("\r")):]
     text = eol.join(block) + tail
     return "".join(rows[:start]) + text + "".join(rows[end + 1:])
+
+
+SNAPSHOT_VERSION = 1  # the `version` of zennotes.json (AC106)
+SNAPSHOT_TEMP = ".zennotes.json."  # the prefix of a temporary file of save_snapshot()
+SNAPSHOT_PARTS = ("items", "courses", "adopted")  # the objects of the snapshot (plan decision 3)
+MT_KEEP = 3  # the current MACTrack value and two earlier values of a shared key (AC88)
+
+
+def empty_snapshot():
+    """Give a new snapshot with no record."""
+    return {"version": SNAPSHOT_VERSION, **{part: {} for part in SNAPSHOT_PARTS}}
+
+
+def load_snapshot(path=None):
+    """Give (data, state) for the snapshot file zennotes.json (AC90, AC106, AC107, plan decision 3).
+
+    The state is one of:
+    - `ok`: the file is a JSON object with `version` 1. The data is that object, with an empty
+      object for each absent part of SNAPSHOT_PARTS.
+    - `absent`: there is no file. There is no log line.
+    - `bad`: the bridge cannot read the file, the file is not UTF-8 JSON, the file is not a JSON
+      object, or a part of SNAPSHOT_PARTS is not an object. There is one log line (AC90).
+    - `foreign`: the file is a JSON object with no `version` key, or with a `version` value other
+      than the number 1. There is one log line (AC107).
+    Each state other than `ok` gives a new empty snapshot as the data. This function changes no
+    file. A log line has the type of the error only, and no part of the file."""
+    path = path or store.bridge_path()
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read().decode("utf-8"))
+    except FileNotFoundError:
+        return empty_snapshot(), "absent"
+    except (OSError, ValueError, RecursionError) as e:
+        # json.JSONDecodeError and UnicodeDecodeError are ValueError. A deep JSON nest gives RecursionError.
+        log.warning("zennotes: the snapshot file cannot be read (%s); no override in this run", type(e).__name__)
+        return empty_snapshot(), "bad"
+    if not isinstance(data, dict):
+        log.warning("zennotes: the snapshot file is not a JSON object; no override in this run")
+        return empty_snapshot(), "bad"
+    version = data.get("version")
+    # True is equal to 1 in Python, so the type check is necessary.
+    if type(version) is not int or version != SNAPSHOT_VERSION:
+        log.warning("zennotes: the snapshot file has an unknown version; no override and no snapshot write in this run")
+        return empty_snapshot(), "foreign"
+    for part in SNAPSHOT_PARTS:
+        data.setdefault(part, {})
+        if not isinstance(data[part], dict):
+            log.warning("zennotes: the snapshot file has a bad %s part; no override in this run", part)
+            return empty_snapshot(), "bad"
+    return data, "ok"
+
+
+def save_snapshot(path, data):
+    """Write data as the snapshot file zennotes.json, with `version` 1 (AC106).
+
+    The `version` of data does not go into the file, and the data of the caller does not change.
+    An absent part of SNAPSHOT_PARTS gets an empty object. As in store.write_session(), the data goes
+    to a new temporary file from mkstemp() in the same folder, which has mode 0600 from creation.
+    os.replace() then puts it in the place of zennotes.json, so the file has mode 0600 also when an
+    old file had another mode. On each error, the temporary file is deleted, the old file stays, and
+    the error goes to the caller."""
+    path = path or store.bridge_path()
+    doc = empty_snapshot()
+    doc.update((k, v) for k, v in data.items() if k != "version")
+    text = json.dumps(doc, indent=1, sort_keys=True).encode()
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=SNAPSHOT_TEMP)
+    try:
+        try:
+            view = memoryview(text)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _same(a, b):
+    """True when a and b are the same MACTrack value. A bool is not equal to a number here."""
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
+def push_mt(record, key, value):
+    """Add the MACTrack value of a shared key to the snapshot record of an item (AC88).
+
+    The list record["keys"][key]["mt"] has the current value last, and up to two earlier values
+    before it, the oldest first. When value is the same as the current value, nothing changes. Else,
+    an earlier copy of value goes out of the list, value goes at the end, and the oldest values go
+    out above MT_KEEP values. A list that is not a list (from an old file) starts again. Give True
+    when the list changed. The other fields of the record do not change."""
+    entry = record.setdefault("keys", {}).setdefault(key, {})
+    mt = entry.get("mt")
+    if not isinstance(mt, list):
+        mt = []
+    if mt and _same(mt[-1], value):
+        return False
+    mt = [v for v in mt if not _same(v, value)] + [value]
+    entry["mt"] = mt[-MT_KEEP:]
+    return True

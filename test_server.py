@@ -8299,6 +8299,152 @@ def test_bridge_info_block():
             raise AssertionError(f"not refused: {bad!r}")
 
 
+# MCT-003 AC106, plan decision 3 — save_snapshot() writes zennotes.json with `version` 1 and mode
+# 0600 through a temporary file and a rename in the state directory (mode 0700); load_snapshot() gives
+# the same data with the state `ok`; a failed write keeps the old file and leaves no temporary file
+def test_snapshot_round_trip():
+    from sources import store
+    from sources import zennotes as zn
+
+    state = Path(tempfile.mkdtemp(prefix="snapshot-", dir=TEST_HOME))
+    with env(XDG_STATE_HOME=str(state)), umask(0):
+        path = store.bridge_path()
+        assert mode_of(os.path.dirname(path)) == 0o700, oct(mode_of(os.path.dirname(path)))
+        data = {"items": {"fake-1": {"path": "MATH 1ZA3/Quiz é.md", "ids": ["fake-1", "fake-2"], "type": "task",
+                                     "title": "Quiz é", "keys": {"due": {"mt": ["2026-12-01", "2026-12-02"],
+                                                                         "note": "2026-12-02"}}}},
+                "courses": {"MATH 1ZA3": "MATH 1ZA3/MATH 1ZA3.md"}, "adopted": {}, "version": 7}
+        with record_calls("open") as opens, record_calls("replace") as replaces:
+            zn.save_snapshot(path, data)
+        assert data["version"] == 7, data  # the data of the caller does not change
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        assert doc["version"] == 1 and type(doc["version"]) is int, doc
+        assert mode_of(path) == 0o600, oct(mode_of(path))
+        assert os.listdir(os.path.dirname(path)) == ["zennotes.json"], os.listdir(os.path.dirname(path))
+        assert not any(Path(a[0]) == Path(path) for a, _ in opens.calls), "zennotes.json was opened directly"
+        assert len(replaces.calls) == 1 and replaces.calls[0][0][1] == path, replaces.calls
+        assert Path(replaces.calls[0][0][0]).parent == Path(path).parent, replaces.calls
+        with capture_log() as log:
+            got, st = zn.load_snapshot(path)
+        assert st == "ok" and log.records == [], (st, log.text())
+        assert got == dict(data, version=1), got
+        # An empty data gives the empty lists of the snapshot form.
+        zn.save_snapshot(path, {})
+        assert zn.load_snapshot(path) == ({"version": 1, "items": {}, "courses": {}, "adopted": {}}, "ok")
+        # An old file with mode 0644 has mode 0600 after a write.
+        os.chmod(path, 0o644)
+        zn.save_snapshot(path, data)
+        assert mode_of(path) == 0o600, oct(mode_of(path))
+        # A write that fails after the temporary file exists keeps the old file and leaves no
+        # temporary file. The error goes to the caller.
+        old = Path(path).read_bytes()
+
+        def fail(args):
+            raise OSError(28, "fake-no space left")
+
+        for name in ("fsync", "replace"):
+            with record_calls(name, fail=fail):
+                try:
+                    zn.save_snapshot(path, {"items": {"fake-9": {}}})
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError(f"no error from {name}")
+            assert Path(path).read_bytes() == old, name
+            assert os.listdir(os.path.dirname(path)) == ["zennotes.json"], (name, os.listdir(os.path.dirname(path)))
+
+
+# MCT-003 AC90 load part — an absent snapshot file gives the state `absent`, an empty snapshot and
+# no log line; a file that the bridge cannot read or parse gives `bad`, an empty snapshot and one log
+# line with no part of the file; the load changes no file
+def test_snapshot_absent_or_bad():
+    from sources import zennotes as zn
+
+    empty = {"version": 1, "items": {}, "courses": {}, "adopted": {}}
+    d = Path(tempfile.mkdtemp(prefix="snapshot-", dir=TEST_HOME))
+    path = d / "zennotes.json"
+    with capture_log() as log:
+        assert zn.load_snapshot(str(path)) == (empty, "absent")
+    assert log.records == [], log.text()
+    assert os.listdir(d) == []
+    bad = [b"{not json fake-secret", b"[]", b'["fake-secret"]', b"", b"null", b"42", b'"fake-secret"',
+           b"\xff\xfe{}", b'{"version": 1, "items": ["fake-secret"]}', b'{"version": 1, "courses": "x"}',
+           b'{"version": 1, "adopted": 3}', b"[" * 100000]
+    for data in bad:
+        path.write_bytes(data)
+        with capture_log() as log:
+            got, st = zn.load_snapshot(str(path))
+        assert st == "bad" and got == empty, (data[:40], st, got)
+        assert len(log.records) == 1, (data[:40], log.text())
+        assert "fake-secret" not in log.text() and "not json" not in log.text(), log.text()
+        assert path.read_bytes() == data and os.listdir(d) == ["zennotes.json"], data[:40]
+    # A path that the bridge cannot read as a file (a folder) is also `bad`.
+    path.unlink()
+    path.mkdir()
+    with capture_log() as log:
+        assert zn.load_snapshot(str(path)) == (empty, "bad")
+    assert len(log.records) == 1, log.text()
+    # The returned empty snapshot is a new object each time, so a run can change it.
+    path.rmdir()
+    a, _ = zn.load_snapshot(str(path))
+    a["items"]["x"] = {}
+    assert zn.load_snapshot(str(path)) == (empty, "absent")
+
+
+# MCT-003 AC107 load part — a snapshot file with no `version` key or with a `version` value other than
+# 1 gives the state `foreign` and one log line; the file stays byte for byte
+def test_snapshot_foreign_version():
+    from sources import zennotes as zn
+
+    empty = {"version": 1, "items": {}, "courses": {}, "adopted": {}}
+    d = Path(tempfile.mkdtemp(prefix="snapshot-", dir=TEST_HOME))
+    path = d / "zennotes.json"
+    for doc in ({}, {"items": {"fake-1": {"title": "fake-secret"}}}, {"version": 2, "items": {}},
+                {"version": "1"}, {"version": True}, {"version": 0}, {"version": None}):
+        data = json.dumps(doc).encode()
+        path.write_bytes(data)
+        with capture_log() as log:
+            got, st = zn.load_snapshot(str(path))
+        assert st == "foreign" and got == empty, (doc, st, got)
+        assert len(log.records) == 1, (doc, log.text())
+        assert "fake-secret" not in log.text(), log.text()
+        assert path.read_bytes() == data and os.listdir(d) == ["zennotes.json"], doc
+    # Version 1 is `ok`, also with no `items`, `courses` or `adopted` key.
+    path.write_text('{"version": 1, "items": {"fake-1": {"title": "T"}}}')
+    with capture_log() as log:
+        assert zn.load_snapshot(str(path)) == (dict(empty, items={"fake-1": {"title": "T"}}), "ok")
+    assert log.records == [], log.text()
+
+
+# MCT-003 AC88 — push_mt() keeps the current MACTrack value of a shared key and up to two earlier
+# values, the oldest first; the same value as the current value is not added again
+def test_snapshot_mt_history():
+    from sources import zennotes as zn
+
+    record = {}
+    for value in ("D1", "D2", "D3", "D4"):
+        assert zn.push_mt(record, "due", value) is True, value
+    assert record["keys"]["due"]["mt"] == ["D2", "D3", "D4"], record
+    assert zn.push_mt(record, "due", "D4") is False
+    assert record["keys"]["due"]["mt"] == ["D2", "D3", "D4"], record
+    # A value that is an earlier value becomes the current value, and the list has no copy of it.
+    assert zn.push_mt(record, "due", "D3") is True
+    assert record["keys"]["due"]["mt"] == ["D2", "D4", "D3"], record
+    # Each key has its own list. The other fields of the record stay.
+    record["keys"]["due"]["note"] = "D3"
+    record["title"] = "T"
+    assert zn.push_mt(record, "done", False) is True and zn.push_mt(record, "done", True) is True
+    assert record["keys"]["done"]["mt"] == [False, True], record
+    assert record["keys"]["due"] == {"mt": ["D2", "D4", "D3"], "note": "D3"} and record["title"] == "T", record
+    # A bool and a number are different values, so 1 after True is a change.
+    assert zn.push_mt(record, "weight", True) is True and zn.push_mt(record, "weight", 1) is True
+    assert record["keys"]["weight"]["mt"] == [True, 1], record
+    # None (no value) is a value too; and a bad list from an old file starts again.
+    assert zn.push_mt(record, "weight", None) is True and record["keys"]["weight"]["mt"] == [True, 1, None]
+    record["keys"]["when"] = {"mt": "bad"}
+    assert zn.push_mt(record, "when", "W1") is True and record["keys"]["when"]["mt"] == ["W1"], record
+
+
 
 if __name__ == "__main__":
     failed = 0
