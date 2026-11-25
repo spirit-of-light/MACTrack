@@ -7960,6 +7960,346 @@ def test_bridge_read_note_skips():
 
 
 
+# ---- Plan MCT-003 Step 7: note shapes: task, event and course notes --------------------------------
+# The tests write each shape with frontmatter.update() and read it back with the bridge reader and
+# with zn_fields(). zn_outside_lines() is a small copy of the zn fence rules of the body scanners
+# (taskFenceRe in internal/vault/tasks.go and events.go, and StripCodeContent in parse.go).
+
+ZN_TASK_FENCE = re.compile(r"[\t\n\f\r ]*(```|~~~)")
+ZN_FENCE_LINE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
+
+
+def bridge_item(**kw):
+    """One item of course_view() with the keys of merged_items()."""
+    item = {"id": 7, "ids": [7], "course": "MATH 1ZA3", "source": "avenue", "source_id": "a:7",
+            "title": "Quiz 1", "kind": "quiz", "due": None, "weight": None, "done": 0, "mark": None,
+            "out_of": None, "url": None, "progress": None, "closed": None, "missing": 0,
+            "overridden": {}}
+    item.update(kw)
+    return item
+
+
+def bridge_note(item, marker="tag", text=None):
+    """The note text that the keys of item_keys() give for item."""
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    set_, remove = zn.item_keys(item, marker, text)
+    return fm.update(text or "", set=set_, remove=remove)
+
+
+def zn_outside_lines(body):
+    """The body lines that zn reads outside fenced code, for the two zn fence rules."""
+    task_rule, strip_rule = [], []
+    marker = None
+    for line in body.split("\n"):
+        m = ZN_TASK_FENCE.match(line)
+        if m:
+            if marker is None:
+                marker = m.group(1)
+            elif m.group(1) == marker:
+                marker = None
+            continue
+        if marker is None:
+            task_rule.append(line)
+    fence = None
+    for line in body.split("\n"):
+        m = ZN_FENCE_LINE.fullmatch(line)
+        if m:
+            char, rest = m.group(1)[0], m.group(2)
+            if fence is None and (char == "~" or "`" not in rest):
+                fence = (char, len(m.group(1)))
+                continue
+            if fence is not None and char == fence[0] and len(m.group(1)) >= fence[1] and rest.strip() == "":
+                fence = None
+                continue
+        if fence is None:
+            strip_rule.append(line)
+    return task_rule, strip_rule
+
+
+# MCT-003 AC1, AC9, AC56, AC59 — the task kinds, and an exam with no due, give a task note
+def test_bridge_task_shape():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    kinds = ("quiz", "lab", "assignment", "homework", "other", "practice", "exam", "midterm", "test")
+    with local_zone("EST5"):
+        for kind in kinds:
+            item = bridge_item(kind=kind, title=f"{kind} 1")
+            assert not zn.is_event(item), kind
+            note = bridge_note(item)
+            fields = fm.read(note)[0]
+            assert fields == zn_fields(note), (kind, note)
+            assert fields == {"tags": ["task"], "status": ["open"], "mactrack_id": ["7"],
+                              "title": [f"{kind} 1"], "course": ["MATH 1ZA3"], "kind": [kind]}, note
+            assert fm.has_task_tag(fields) and not fm.has_page_type(note, "event"), note
+        # AC9: a done item and an item with a mark give `status: done`.
+        for kw in ({"done": 1}, {"done": True}, {"mark": 0, "out_of": 10}, {"mark": 8.5, "done": 0}):
+            fields = fm.read(bridge_note(bridge_item(**kw)))[0]
+            assert fields["status"] == ["done"], (kw, fields)
+        # A task note with a due has `due` and no `when`.
+        note = bridge_note(bridge_item(kind="lab", due="2026-12-01T23:59:00-05:00"))
+        fields = fm.read(note)[0]
+        assert fields["due"] == ["2026-12-01T23:59"] and "when" not in fields, note
+        # An exam with a due that is not a date is a task note with no due.
+        item = bridge_item(kind="exam", due="soon")
+        assert not zn.is_event(item)
+        assert "due" not in fm.read(bridge_note(item))[0]
+    # AC58: an event note that becomes a task gets the marker, `status` and `due`, and loses `when`
+    # and `page-type: event`. The user keys and the body stay.
+    event = "---\npage-type: event\nwhen: 2026-12-01\nmactrack_id: 7\npriority: high\n---\nmy text\n"
+    note = bridge_note(bridge_item(kind="lab", due="2026-12-02"), text=event)
+    fields = fm.read(note)[0]
+    assert fm.has_task_tag(fields) and not fm.has_page_type(note, "event"), note
+    assert "when" not in fields and "page-type" not in fields and fields["due"] == ["2026-12-02"], note
+    assert fields["priority"] == ["high"] and note.endswith("---\nmy text\n"), note
+    note = bridge_note(bridge_item(kind="lab"), "page-type", text=event)
+    assert fm.has_page_type(note, "task") and not fm.has_task_tag(fm.read(note)[0]), note
+    # A note that already has a task marker keeps it, and its other tags stay (AC72).
+    for text in ("---\ntags: [x, task]\n---\n", "---\ntags: [x, '#Task']\n---\n"):
+        assert "tags" not in zn.item_keys(bridge_item(), "page-type", text)[0], text
+    keys = zn.item_keys(bridge_item(), "tag", "---\ntags: [x, y]\n---\n")[0]
+    assert keys["tags"] == ["x", "y", "task"], keys
+    assert "page-type" not in zn.item_keys(bridge_item(), "tag", "---\npage-type: task\n---\n")[0]
+
+
+# MCT-003 AC2 — an exam, a midterm or a test with a due gives an event note
+def test_bridge_event_shape():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    with local_zone("EST5"):
+        for kind, due, when in (("exam", "2026-12-01T23:59:00-05:00", "2026-12-01T23:59"),
+                                ("midterm", "2026-12-01", "2026-12-01"),
+                                ("test", "2026-12-02T03:00:00+00:00", "2026-12-01T22:00")):
+            item = bridge_item(kind=kind, due=due, title="Final", done=1, mark=40, out_of=50)
+            assert zn.is_event(item), kind
+            for marker in ("tag", "page-type"):
+                note = bridge_note(item, marker)
+                fields = fm.read(note)[0]
+                assert fields == zn_fields(note), note
+                assert fm.has_page_type(note, "event") and fields["when"] == [when], note
+                assert not fm.has_task_tag(fields) and not fm.has_page_type(note, "task"), note
+                assert "status" not in fields and "due" not in fields and "tags" not in fields, note
+                assert {k: fields[k] for k in ("mactrack_id", "title", "course", "kind")} == {
+                    "mactrack_id": ["7"], "title": ["Final"], "course": ["MATH 1ZA3"], "kind": [kind]}, note
+                assert (fields["mark"], fields["out_of"]) == (["40"], ["50"]), note
+        # AC57: a task note that becomes an event loses `status`, `due` and the task tag, and its
+        # other tags, the user keys and the body stay.
+        task = "---\ntags: [task, exam-prep]\nstatus: open\ndue: 2026-12-01\nmactrack_id: 7\nprio: 1\n---\nbody [[x]]\n"
+        note = bridge_note(bridge_item(kind="exam", due="2026-12-03"), text=task)
+        fields = fm.read(note)[0]
+        assert fm.has_page_type(note, "event") and fields["when"] == ["2026-12-03"], note
+        assert fields["tags"] == ["exam-prep"] and "status" not in fields and "due" not in fields, note
+        assert fields["prio"] == ["1"] and note.endswith("---\nbody [[x]]\n"), note
+        note = bridge_note(bridge_item(kind="exam", due="2026-12-03"), text="---\ntags: [task]\n---\n")
+        assert "tags" not in fm.read(note)[0], note
+
+
+# MCT-003 AC3 shape part — the zn setting gives the marker of a new task note
+def test_bridge_marker_shape():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    note = bridge_note(bridge_item(), "page-type")
+    fields = fm.read(note)[0]
+    assert fm.has_page_type(note, "task") and fields["page-type"] == ["task"], note
+    assert not fm.has_task_tag(fields) and "tags" not in fields, note
+    assert zn_fields(note)["page-type"] == ["task"]
+    for marker in ("tag", "TAG", "", None):
+        note = bridge_note(bridge_item(), marker)
+        fields = fm.read(note)[0]
+        assert fields["tags"] == ["task"] and "page-type" not in fields, (marker, note)
+        assert note.startswith("---\ntags: [task]\n"), note
+    # The setting from the zn config.toml, through zn_marker().
+    for setting, want in (("page-type", "page-type"), ("tag", "tag"), (None, "tag")):
+        with vault_env(marker=setting):
+            note = bridge_note(bridge_item(), zn.zn_marker())
+            assert fm.has_page_type(note, "task") == (want == "page-type"), (setting, note)
+            assert fm.has_task_tag(fm.read(note)[0]) == (want == "tag"), (setting, note)
+
+
+# MCT-003 AC4, AC5 — a due in the local zone of the machine, and a date with no time
+def test_bridge_local_due():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    with local_zone("EST5"):
+        assert zn.local_due("2026-12-01T23:59:00-05:00") == "2026-12-01T23:59"
+        assert zn.local_due("2026-12-02T04:59:30+00:00") == "2026-12-01T23:59"
+        assert zn.local_due("2026-12-02T04:59:00Z") == "2026-12-01T23:59"
+        # A due with no zone is local time already (parse_due() of server.py).
+        assert zn.local_due("2026-12-01T23:59:00") == "2026-12-01T23:59"
+        assert zn.local_due("2026-12-01") == "2026-12-01"
+        assert zn.local_due(" 2026-12-01 ") == "2026-12-01"
+        for bad in (None, "", "soon", "2026-13-01", "2026-02-30", "2026-12-01T25:00", 20261201):
+            assert zn.local_due(bad) is None, bad
+        task = fm.read(bridge_note(bridge_item(due="2026-12-01T23:59:00-05:00")))[0]
+        event = fm.read(bridge_note(bridge_item(kind="exam", due="2026-12-01T23:59:00-05:00")))[0]
+        assert task["due"] == ["2026-12-01T23:59"] and event["when"] == ["2026-12-01T23:59"]
+        task = fm.read(bridge_note(bridge_item(due="2026-12-01")))[0]
+        event = fm.read(bridge_note(bridge_item(kind="test", due="2026-12-01")))[0]
+        assert task["due"] == ["2026-12-01"] and event["when"] == ["2026-12-01"]
+    with local_zone("UTC0"):
+        assert zn.local_due("2026-12-01T23:59:00-05:00") == "2026-12-02T04:59"
+        assert zn.local_due("2026-12-01") == "2026-12-01"
+
+
+# MCT-003 AC6 — weight, mark and out_of are numbers in the note
+def test_bridge_numbers():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    note = bridge_note(bridge_item(weight=12.5, mark=18.0, out_of=20.0))
+    fields = fm.read(note)[0]
+    assert (fields["weight"], fields["mark"], fields["out_of"]) == (["12.5"], ["18"], ["20"]), note
+    assert "weight: 12.5\n" in note and "mark: 18\n" in note and "out_of: 20\n" in note, note
+    assert fields == zn_fields(note)
+    note = bridge_note(bridge_item(weight=2 / 3, mark=0, out_of=7))
+    fields = fm.read(note)[0]
+    assert float(fields["weight"][0]) == 2 / 3 and fields["mark"] == ["0"], note
+    # No value, or a value that is not a finite number, gives no key.
+    for value in (None, float("nan"), float("inf"), True, "12"):
+        set_, remove = zn.item_keys(bridge_item(weight=value, mark=value, out_of=value), "tag")
+        assert not set(zn.NUMBER_KEYS) & set(set_) and set(zn.NUMBER_KEYS) <= set(remove), value
+    # The note of an item whose weight goes away loses the key.
+    note = bridge_note(bridge_item(), text="---\nweight: 10\nmark: 3\n---\n")
+    assert "weight" not in fm.read(note)[0] and "mark" not in fm.read(note)[0], note
+
+
+# MCT-003 AC7, AC109 — only an https URL of a known host with no secret word gets a `url` key
+def test_bridge_url_filter():
+    from sources import HOSTS
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    for host in HOSTS:
+        url = f"https://{host}/d2l/home/6606?ou=6606#top"
+        if host.startswith("."):
+            assert not zn.url_ok(url), url  # plan ambiguity A8: an exact host name only
+            continue
+        assert zn.url_ok(url), url
+        fields = fm.read(bridge_note(bridge_item(url=url)))[0]
+        assert fields["url"] == [url], (url, fields)
+    good = "https://avenue.mcmaster.ca/d2l/le/content/6606/viewContent/1/View?ou=6606"
+    assert zn.url_ok(good) and zn.url_ok("https://Avenue.McMaster.ca/x")
+    refused = [
+        "http://avenue.mcmaster.ca/d2l/home/6606", "https://example.com/x",
+        "https://avenue.mcmaster.ca.example.com/x", "https://user@avenue.mcmaster.ca/x",
+        "https://user:pw@avenue.mcmaster.ca/x", "https://avenue.mcmaster.ca:99999/x",
+        "javascript:alert(1)", "", None, 7, "avenue.mcmaster.ca/x", "//avenue.mcmaster.ca/x",
+        "https://avenue.mcmaster.ca/a b", "https://avenue.mcmaster.ca/a\tb", "https://avenue.mcmaster.ca/x\n",
+        "https://avenue.mcmaster.ca/[[x]]", "https://[::1/x",
+        # AC109: a secret word in the query or the fragment, in each letter case.
+        "https://avenue.mcmaster.ca/x?code=fake-c", "https://avenue.mcmaster.ca/x?access_token=fake-t",
+        "https://avenue.mcmaster.ca/x#session=fake-s", "https://avenue.mcmaster.ca/x?Ticket=fake-x",
+        "https://login.microsoftonline.com/x?SAMLRequest=fake-r", "https://app.crowdmark.com/x#a=1&CODE=fake-c",
+    ]
+    for url in refused:
+        assert not zn.url_ok(url), url
+        set_, remove = zn.item_keys(bridge_item(url=url), "tag")
+        assert "url" not in set_ and "url" in remove, url
+        note = bridge_note(bridge_item(url=url), text="---\nurl: https://avenue.mcmaster.ca/old\n---\n")
+        assert "url" not in fm.read(note)[0], (url, note)
+    # A secret word in the path is not in the query or the fragment.
+    assert zn.url_ok("https://avenue.mcmaster.ca/code/token?ou=6606")
+
+
+# MCT-003 AC8, AC53, AC80 key part — the course note keys, with `events: false`
+def test_bridge_course_shape():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    course = {"grade": 87.25, "graded_pct": 40.0, "approximate": True, "info": [{"name": "Room", "value": "T13"}]}
+    set_, remove = zn.course_keys("MATH 1ZA3", course)
+    note = fm.update("", set=set_, remove=remove)
+    fields = fm.read(note)[0]
+    assert fields == zn_fields(note) == {"mactrack_course": ["MATH 1ZA3"], "grade": ["87.25"],
+                                         "graded_pct": ["40"], "approximate": ["true"],
+                                         "events": ["false"]}, note
+    assert "events: false\n" in note, note
+    # A course note is no task and no event note.
+    assert not fm.has_task_tag(fields) and not fm.has_page_type(note, "task"), note
+    assert not fm.has_page_type(note, "event") and "page-type" not in fields, note
+    # No grade gives no grade key, and the other keys stay.
+    set_, remove = zn.course_keys("CS 1MD3", {"grade": None, "graded_pct": 0, "approximate": False, "info": []})
+    note = fm.update("---\ngrade: 90\nevents: true\n---\nmy notes\n", set=set_, remove=remove)
+    fields = fm.read(note)[0]
+    assert "grade" not in fields and fields["graded_pct"] == ["0"] and fields["approximate"] == ["false"], note
+    assert fields["events"] == ["false"] and fields["mactrack_course"] == ["CS 1MD3"], note
+    assert note.endswith("---\nmy notes\n"), note
+    # A user who removes `events` gets it again; a course code goes through clean().
+    set_, _ = zn.course_keys("A\x1b[[B", course)
+    assert set_["mactrack_course"] == "A[ [B" and set_["events"] is False, set_
+
+
+# MCT-003 AC54, AC78, AC79, AC81 block part, AC82 info part — the info block is one fenced code block
+# between the MACTrack markers, and zn finds no task, event, tag or link in it
+def test_bridge_info_block():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    info = [{"name": "Lab room", "value": "T13 107"}, {"name": "Seat", "value": ""},
+            {"name": "Score", "value": 12.5}, "- [ ] x due:2026-12-01", "- x when:2026-12-01",
+            "x when:2026-12-01", "@repeat:weekly", "#tag", "[[Note]]", "```", "  ````js", "\t```",
+            "~~~", zn.INFO_END, " " + zn.INFO_START, "a\tb\x1b[31mc\x7f\x85d e\vf\fg", "two\nlines\r\nx"]
+    lines = zn.info_lines(info)
+    assert lines == ["Lab room: T13 107", "Seat", "Score: 12.5", "- [ ] x due:2026-12-01",
+                     "- x when:2026-12-01", "x when:2026-12-01", "@repeat:weekly", "#tag", "[[Note]]",
+                     "\\```", "\\  ````js", "\\ ```", "~~~", "\\" + zn.INFO_END,
+                     "\\ " + zn.INFO_START, "a b[31mcd efg", "two", "lines", "x"], lines
+    for line in lines:
+        assert control_chars(line) == [], repr(line)
+    # A new block: the markers, a fence, the lines, a fence and the end marker (AC78).
+    block = [zn.INFO_START, "```"] + lines + ["```", zn.INFO_END]
+    body = zn.info_block("", info)
+    assert body == "\n".join(block) + "\n", body
+    # Only the first line and the last line start with three backticks (AC79).
+    inner = body.split("\n")[1:-2]
+    assert [i for i, x in enumerate(inner) if x.lstrip(" \t").startswith("```")] == [0, len(inner) - 1], inner
+    # The full course note: zn finds no task line, no event line, no tag and no link outside the
+    # fence, and the frontmatter has `events: false` (AC81).
+    set_, remove = zn.course_keys("MATH 1ZA3", {"grade": 80, "graded_pct": 50, "approximate": False})
+    user = "# My notes\n\nSee the lab.\n"
+    note = fm.update(user, set=set_, remove=remove)
+    head = note[:len(note) - len(user)]
+    note = head + zn.info_block(user, info)
+    assert zn_fields(note)["events"] == ["false"] and set(zn_fields(note)) == set(set_), note
+    body = fm.split(note)[1]
+    for outside in zn_outside_lines(body):
+        assert outside == ["# My notes", "", "See the lab.", "", zn.INFO_START, zn.INFO_END, ""], outside
+    assert zn_wikilinks(fm.split(note)[1].replace("[[Note]]", "")) == []
+    # User text before and after the block stays byte for byte when the block changes (AC54).
+    before, after = "intro\r\nwith CRLF\r\n\r\n", "\r\nafter [[Link]] #tag\r\nend"
+    text = before + zn.info_block("", ["old"]).replace("\n", "\r\n") + after
+    new = zn.info_block(text, ["new", "```"])
+    assert new == before + "\r\n".join([zn.INFO_START, "```", "new", "\\```", "```", zn.INFO_END]) + "\r\n" + after, new
+    assert zn.info_block(new, ["new", "```"]) == new
+    # An end marker at the end of the text with no line end keeps no line end.
+    text = "a\n" + zn.INFO_START + "\n```\nold\n```\n  " + zn.INFO_END
+    assert zn.info_block(text, ["n"]) == "a\n" + zn.INFO_START + "\n```\nn\n```\n" + zn.INFO_END, zn.info_block(text, ["n"])
+    # A body with no marker gets the block at the end, after an empty line. No info and no
+    # marker give the body unchanged; no info with markers gives an empty fence.
+    assert zn.info_block("user", ["x"]) == "user\n\n" + "\n".join([zn.INFO_START, "```", "x", "```", zn.INFO_END]) + "\n"
+    assert zn.info_block("user\n", []) == "user\n" and zn.info_block("", None) == ""
+    assert zn.info_block(zn.info_block("u\n", ["x"]), []) == "u\n\n" + "\n".join([zn.INFO_START, "```", "```", zn.INFO_END]) + "\n"
+    # The info lines from site text cannot make a second marker: the next run finds one pair.
+    once = zn.info_block("u\n", [zn.INFO_END, zn.INFO_START])
+    assert zn.info_block(once, ["y"]) == zn.info_block("u\n", ["y"])
+    # Markers that are not one pair give ValueError, and the bridge changes no user text.
+    for bad in (zn.INFO_START + "\n", zn.INFO_END + "\n", zn.INFO_END + "\n" + zn.INFO_START + "\n",
+                zn.INFO_START + "\n" + zn.INFO_START + "\n" + zn.INFO_END + "\n",
+                zn.INFO_START + "\n" + zn.INFO_END + "\n" + zn.INFO_END + "\n"):
+        try:
+            zn.info_block("u\n" + bad, ["x"])
+        except ValueError as e:
+            assert str(e) == zn.BAD_INFO_MARKERS
+        else:
+            raise AssertionError(f"not refused: {bad!r}")
+
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

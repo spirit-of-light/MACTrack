@@ -23,19 +23,30 @@ and each folder above MAX_DEPTH, and it stops above MAX_ENTRIES files and folder
 one note with O_NOFOLLOW and at most MAX_NOTE_BYTES bytes. It skips a hard-linked note and a large
 note before it reads a byte, and it reads again when the note changes during the read.
 
+The note shapes (AC1-AC9, AC53, AC54, AC56, AC59, AC78-AC82, AC109, plan decisions 12-14):
+item_keys() gives the keys of a task note or an event note, and course_keys() the keys of a course
+note. local_due() gives a due in the local time zone, and url_ok() refuses each URL that is not an
+https URL of a known host, or that has a secret word in its query or fragment. info_block() writes
+the `info` lines of a course into one fenced code block between two MACTrack markers, so zn finds no
+task, event, tag or link in them.
+
 This module does not import server.py, and uses the standard library only (MCT-001 AC1).
 A reason from config() contains no value of a variable, so a log line with it shows no path.
 """
 import errno
 import logging
 import os
+import re
 import secrets
 import stat
 import tomllib
 import unicodedata
 from collections import namedtuple
+from datetime import date, datetime
+from urllib.parse import urlsplit
 
-from .frontmatter import SPACES
+from . import HOSTS
+from .frontmatter import SPACES, clean, has_page_type, has_task_tag, read
 
 DEFAULT_FOLDER = "MACTrack"
 NAME_CHARS = 100  # the maximum number of characters of a file name (AC62)
@@ -457,3 +468,256 @@ def read_note(dir_fd, name, path=None):
         log.warning("zennotes: skipped note %s, not UTF-8 text", show(path))
         return None
     return Note(text, after)
+
+
+# ---- The note shapes (spec MCT-003 AC1-AC9, AC53, AC54, AC56, AC59, AC78-AC82, AC109) -----------
+#
+# These functions are pure: they read no file and write no file. They give the keys that a run
+# writes with frontmatter.update(), and the body of a course note. Each text value from site text
+# goes through clean(), so a value is the text that the reader and zn read back.
+
+EVENT_KINDS = ("exam", "midterm", "test")  # with a due, these kinds give an event note (AC2, AC56)
+NUMBER_KEYS = ("weight", "mark", "out_of")  # the number keys of an item note (AC6)
+# AC109: a URL whose query or fragment contains one of these words (in lower case) is refused.
+URL_WORDS = ("code", "token", "session", "ticket", "saml")
+INFO_START = "<!-- mactrack:info:start -->"  # the start marker of the info block (AC54)
+INFO_END = "<!-- mactrack:info:end -->"  # the end marker of the info block (AC54)
+FENCE = "```"  # the first line and the last line of the fenced code block (AC78)
+BAD_INFO_MARKERS = "the info markers of the course note are not one pair"
+
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# The C0 control characters, DEL and the C1 control characters (AC82).
+_INFO_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
+# zn finds a fence at a line that starts with three backticks after spaces and tabs (AC79).
+_FENCE_LINE = re.compile(r"[ \t]*```")
+_BODY_LINE = re.compile(r"[^\n]*\n|[^\n]+\Z")
+
+
+def local_due(due):
+    """Give a MACTrack due as the zn `due` or `when` value, or None (AC4, AC5, plan decision 13).
+
+    A due with a date only (`2026-12-01`) stays a date. A due with a time gives the local date and
+    time `YYYY-MM-DDTHH:MM` of this machine: a due with a zone goes to the local zone, and a due
+    with no zone is already local time, as parse_due() of server.py reads it. A value that is not a
+    date gives None."""
+    if not isinstance(due, str):
+        return None
+    due = due.strip(SPACES)
+    if _DATE.fullmatch(due):
+        try:
+            date.fromisoformat(due)
+        except ValueError:
+            return None
+        return due
+    try:
+        d = datetime.fromisoformat(due)
+    except ValueError:
+        return None
+    if d.tzinfo is not None:
+        try:
+            d = d.astimezone()
+        except (OverflowError, ValueError):
+            return None
+    return f"{d.year:04d}-{d.month:02d}-{d.day:02d}T{d.hour:02d}:{d.minute:02d}"
+
+
+def url_ok(url):
+    """True when the bridge can write the item URL into a note, unchanged (AC7, AC109, plan
+    decision 14).
+
+    The URL must have the scheme `https`, no user name and no password, and a host name that is
+    exactly an entry of sources.HOSTS, with no dot at the start. Its query and its fragment, in lower case, must not contain
+    a word of URL_WORDS. A URL that clean() changes, or with a space, is refused too, because the
+    note must have the value unchanged."""
+    if not isinstance(url, str) or url == "" or clean(url) != url or any(c in SPACES for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        parts.port  # a bad port gives ValueError
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username is not None or parts.password is not None:
+        return False
+    # A HOSTS entry with a dot at the start is a cookie domain, not a host name (plan ambiguity A8).
+    if host is None or host.startswith(".") or host not in HOSTS:
+        return False
+    secret = (parts.query + "#" + parts.fragment).lower()
+    return not any(word in secret for word in URL_WORDS)
+
+
+def is_event(item):
+    """True when the item gives an event note: a kind of EVENT_KINDS with a due (AC2, AC56)."""
+    return item.get("kind") in EVENT_KINDS and local_due(item.get("due")) is not None
+
+
+def _number(value):
+    """Give a number value for a note, or None. A float with no fraction becomes an int, so the note
+    has `20`, not `20.0`. A value that is not a finite number gives None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        if value.is_integer() and abs(value) < 2 ** 53:
+            return int(value)
+    return value
+
+
+def _task_tag(tag):
+    """True when a `tags` item is the zn task tag (as has_task_tag() reads it)."""
+    return (tag[1:] if tag.startswith("#") else tag).lower() == "task"
+
+
+def item_keys(item, marker, text=None):
+    """Give (set, remove) for the note of one item of course_view(): the keys that a run writes with
+    frontmatter.update(), and the keys that it removes.
+
+    marker is the zn setting from zn_marker(). text is the current note text, or None for a new note.
+    An item of is_event() gives an event note: `page-type: event` and `when`, and no `status`, no
+    `due` and no task tag; the other tags stay (AC2, AC57). Each other item gives a task note: the
+    marker, `status` (`done` for a done item or an item with a mark, else `open`) and `due`, and no
+    `when` (AC1, AC3, AC9, AC56, AC58, AC59). A note that already has a task marker keeps it, also
+    when the setting changes (AC72). The marker of a new task note is `page-type: task` for the
+    setting `page-type`, and the task tag in all other cases.
+
+    Each note gets `mactrack_id`, `title`, `course`, `kind`, the number keys (AC6), `url` when
+    url_ok() accepts it (AC7, AC109), and `mactrack_missing: true` for a missing item (AC14). A key
+    with no MACTrack value is in remove. The run applies the title rule and the edit rule to this
+    result. A text that the reader cannot read gives FrontmatterError."""
+    fields = read(text)[0] if text is not None else {}
+    tags = list(fields.get("tags", []))
+    set_, remove = {}, []
+    due = local_due(item.get("due"))
+    if is_event(item):
+        set_["page-type"] = "event"
+        set_["when"] = due
+        remove += ["status", "due"]
+        if has_task_tag(fields):
+            others = [t for t in tags if not _task_tag(t)]
+            if others:
+                set_["tags"] = others
+            else:
+                remove.append("tags")
+    else:
+        is_task = has_task_tag(fields) or (text is not None and has_page_type(text, "task"))
+        if not is_task:
+            if marker == "page-type":
+                set_["page-type"] = "task"
+            else:
+                set_["tags"] = tags + ["task"]
+        if "page-type" not in set_ and text is not None and has_page_type(text, "event"):
+            remove.append("page-type")
+        done = bool(item.get("done")) or item.get("mark") is not None
+        set_["status"] = "done" if done else "open"
+        if due is None:
+            remove.append("due")
+        else:
+            set_["due"] = due
+        remove.append("when")
+    set_["mactrack_id"] = item["id"]
+    for key in ("title", "course", "kind"):
+        value = item.get(key)
+        set_[key] = clean("" if value is None else str(value))
+    for key in NUMBER_KEYS:
+        value = _number(item.get(key))
+        if value is None:
+            remove.append(key)
+        else:
+            set_[key] = value
+    if url_ok(item.get("url")):
+        set_["url"] = item["url"]
+    else:
+        remove.append("url")
+    if item.get("missing"):
+        set_["mactrack_missing"] = True
+    else:
+        remove.append("mactrack_missing")
+    return set_, remove
+
+
+def course_keys(code, course):
+    """Give (set, remove) for the course note of one course of course_view()["courses"] (AC8, AC53,
+    AC80, plan decision 12).
+
+    The note gets `mactrack_course` with the course code, the grade keys `grade`, `graded_pct` and
+    `approximate`, and `events: false`, so zn reads no inline event in the note. A grade key with no
+    number is in remove. The course note has no task marker and no `page-type`."""
+    set_ = {"mactrack_course": clean("" if code is None else str(code))}
+    remove = []
+    for key in ("grade", "graded_pct"):
+        value = _number(course.get(key))
+        if value is None:
+            remove.append(key)
+        else:
+            set_[key] = value
+    set_["approximate"] = bool(course.get("approximate"))
+    set_["events"] = False
+    return set_, remove
+
+
+def info_lines(info):
+    """Give the lines of the info block for the `info` list of a course (AC78, AC79, AC82, AC83).
+
+    An entry is a dict with `name` and `value` (it gives `name: value`, or `name` for an empty
+    value) or a text. A text is split only at `\\n`. In each line, each tab becomes one space, and
+    each other control character goes away. A line that starts with three backticks after spaces,
+    or that is a marker of the info block after spaces, gets one `\\` before it. Thus no line in
+    the block closes the fence or the block."""
+    out = []
+    for entry in info or ():
+        if isinstance(entry, dict):
+            name = entry.get("name")
+            value = entry.get("value")
+            name = "" if name is None else str(name)
+            value = "" if value is None else str(value)
+            text = f"{name}: {value}" if value != "" else name
+        else:
+            text = "" if entry is None else str(entry)
+        for line in text.split("\n"):
+            line = _INFO_CONTROL.sub("", line.replace("\t", " "))
+            if _FENCE_LINE.match(line) or line.strip(" ") in (INFO_START, INFO_END):
+                line = "\\" + line
+            out.append(line)
+    return out
+
+
+def _marker(line):
+    """Give INFO_START or INFO_END for a marker line (with or without its line end), else None."""
+    text = line.rstrip("\n").rstrip("\r").strip(" \t")
+    return text if text in (INFO_START, INFO_END) else None
+
+
+def info_block(body, info):
+    """Give the body of a course note with the info block for `info` (AC54, AC78, AC79, AC81).
+
+    The block is the start marker, a line of three backticks, the lines of info_lines(), a line of
+    three backticks and the end marker. When the body has one start marker and one end marker after
+    it, only the lines from the start marker to the end marker change; the text before and after
+    them stays byte for byte. When the body has no marker, the block goes at the end, after an empty
+    line. No info and no marker give the body unchanged. Each other set of markers (one marker
+    only, two start markers, an end marker before the start marker) gives ValueError, because the
+    bridge does not know where the user text is. The block uses the line end of the body: CRLF when
+    the first line of the body ends with CRLF, else LF."""
+    # The lines of the body, each with its line end. A line ends only at `\n` (AC83).
+    rows = _BODY_LINE.findall(body)
+    marks = [(i, m) for i, m in ((i, _marker(r)) for i, r in enumerate(rows)) if m is not None]
+    first_end = body.find("\n")
+    eol = "\r\n" if first_end > 0 and body[first_end - 1] == "\r" else "\n"
+    block = [INFO_START, FENCE] + info_lines(info) + [FENCE, INFO_END]
+    if not marks:
+        if not info:
+            return body
+        before = body
+        if before and not before.endswith("\n"):
+            before += eol
+        if before:
+            before += eol
+        return before + eol.join(block) + eol
+    if [m for _, m in marks] != [INFO_START, INFO_END]:
+        raise ValueError(BAD_INFO_MARKERS)
+    start, end = marks[0][0], marks[1][0]
+    end_row = rows[end]
+    tail = end_row[len(end_row.rstrip("\n").rstrip("\r")):]
+    text = eol.join(block) + tail
+    return "".join(rows[:start]) + text + "".join(rows[end + 1:])
