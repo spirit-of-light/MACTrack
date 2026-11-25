@@ -32,6 +32,13 @@ os.environ["MACTRACK_COOKIES"] = str(TEST_HOME / "absent" / "Cookies")
 os.environ["XDG_STATE_HOME"] = str(TEST_HOME / "state")
 atexit.register(shutil.rmtree, TEST_HOME, ignore_errors=True)
 
+# MCT-003 harness: for the full run, no vault is set, and the zn configuration is in the temporary
+# directory. Thus no test reads or writes the real vault or the real zn configuration by accident.
+# A test that needs a vault uses vault_env(). Running copies these values into its process.
+for _name in ("MACTRACK_VAULT", "MACTRACK_VAULT_FOLDER", "MACTRACK_VAULT_READBACK"):
+    os.environ.pop(_name, None)
+os.environ["ZENNOTES_CONFIG_DIR"] = str(TEST_HOME / "zn-config")
+
 
 class Running:
     """Run a copy of server.py and sources/ as `python server.py` in a temp dir,
@@ -625,6 +632,29 @@ def test_merge_override_later_wins():
         assert r["source"] == "avenue", r
         assert r["mark"] == 2, r
         assert overrides_of(r)["mark"]["value"] == 2, overrides_of(r)
+
+
+# MCT-003 AC12 data part — each merged item gives `ids`, the sorted ids of all rows in its group.
+# When a higher-priority Avenue row joins later, the visible `id` changes, but `ids` keeps the old id.
+def test_merged_items_ids():
+    with InProcess() as s:
+        ingest_ok(s, "crowdmark", [CM, dict(CM, source_id="cm-88", course="CHEM 1A03 F26")])
+        items = get_items(s)
+        first = in_course(items, "MATH 1ZA3")
+        assert len(first) == 1, first
+        cm_id = first[0]["id"]
+        assert first[0]["ids"] == [cm_id], first[0]
+        other = in_course(items, "CHEM 1A03")[0]
+        assert other["ids"] == [other["id"]], other
+        ingest_ok(s, "avenue", [AV])
+        items = get_items(s)
+        rows = in_course(items, "MATH 1ZA3")
+        assert len(rows) == 1, rows
+        r = rows[0]
+        av_id = by_sid(items, "avenue")["dropbox:1"]["id"]
+        assert (r["source"], r["id"]) == ("avenue", av_id) and av_id != cm_id, r
+        assert r["ids"] == sorted([cm_id, av_id]), r
+        assert in_course(items, "CHEM 1A03")[0]["ids"] == [other["id"]], items
 
 
 
@@ -2711,6 +2741,59 @@ class env:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+class vault_env:
+    """MCT-003: set MACTRACK_VAULT, MACTRACK_VAULT_FOLDER and ZENNOTES_CONFIG_DIR with env(), and
+    restore them at the end. With no `vault`, make a new vault below TEST_HOME. With `marker`, write
+    a zn config.toml with `task_note_marker`. Refuse (AssertionError) a vault whose real path is not
+    below the real path of TEST_HOME (AC112), before this class makes or changes a file.
+    `with vault_env() as v:` gives v.vault and v.config (the zn configuration directory)."""
+
+    def __init__(self, folder=None, marker=None, vault=None):
+        self.folder, self.marker, self.given = folder, marker, vault
+
+    @staticmethod
+    def check(path):
+        home, real = os.path.realpath(TEST_HOME), os.path.realpath(path)
+        if real == home or os.path.commonpath([real, home]) != home:
+            raise AssertionError(f"vault_env: the vault {real} is not below TEST_HOME {home}")
+
+    def __enter__(self):
+        if self.given is not None:
+            self.check(self.given)
+        base = Path(tempfile.mkdtemp(prefix="vault-env-", dir=TEST_HOME))
+        self.vault = Path(self.given) if self.given is not None else base / "vault"
+        self.check(self.vault)
+        self.vault.mkdir(parents=True, exist_ok=True)
+        self.config = base / "zn-config"
+        self.config.mkdir()
+        if self.marker is not None:
+            (self.config / "config.toml").write_text(f'[terminal]\ntask_note_marker = "{self.marker}"\n')
+        self.env = env(MACTRACK_VAULT=str(self.vault), MACTRACK_VAULT_FOLDER=self.folder,
+                       ZENNOTES_CONFIG_DIR=str(self.config))
+        self.env.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.env.__exit__(*exc)
+
+
+class local_zone:
+    """Set TZ with env() and call time.tzset() at the start and at the end, so the local time of
+    this process is the zone `tz` only in the block."""
+
+    def __init__(self, tz):
+        self.env = env(TZ=tz)
+
+    def __enter__(self):
+        self.env.__enter__()
+        time.tzset()
+        return self
+
+    def __exit__(self, *exc):
+        self.env.__exit__(*exc)
+        time.tzset()
 
 
 class count_connects:
@@ -4869,6 +4952,91 @@ def test_harness_no_real_store():
         assert cookies.is_absolute() and not cookies.exists(), cookies
         assert state.is_absolute() and not state.is_relative_to(home / ".local"), state
         assert not cookies.is_relative_to(home / ".local"), cookies
+
+
+# MCT-003 harness part — the full run and each Running copy have no vault, and the zn configuration
+# is below TEST_HOME; vault_env() refuses the real vault and gives a vault below TEST_HOME
+def test_bridge_env_guard():
+    names = ("MACTRACK_VAULT", "MACTRACK_VAULT_FOLDER", "MACTRACK_VAULT_READBACK")
+    r = Running()
+    try:
+        for env_ in (os.environ, r.env):
+            assert not [n for n in names if n in env_], [n for n in names if n in env_]
+            assert Path(env_["ZENNOTES_CONFIG_DIR"]).is_relative_to(TEST_HOME), env_["ZENNOTES_CONFIG_DIR"]
+    finally:
+        shutil.rmtree(r.dir, ignore_errors=True)
+    before = dict(os.environ)
+    real = Path.home() / "Notes"
+    try:
+        with vault_env(vault=real):
+            pass
+        raise RuntimeError("vault_env() took the real vault")
+    except AssertionError as e:
+        assert "not below TEST_HOME" in str(e), e
+    assert dict(os.environ) == before, "vault_env() changed the environment when it refused the vault"
+    with vault_env(folder="Bridge", marker="page-type") as v:
+        assert os.environ["MACTRACK_VAULT"] == str(v.vault) and v.vault.is_dir(), v.vault
+        assert v.vault.resolve().is_relative_to(TEST_HOME.resolve()), v.vault
+        assert os.environ["MACTRACK_VAULT_FOLDER"] == "Bridge", os.environ["MACTRACK_VAULT_FOLDER"]
+        config = Path(os.environ["ZENNOTES_CONFIG_DIR"])
+        assert config == v.config and config.resolve().is_relative_to(TEST_HOME.resolve()), config
+        assert 'task_note_marker = "page-type"' in (config / "config.toml").read_text()
+    assert dict(os.environ) == before, "vault_env() did not restore the environment"
+    with vault_env() as v:
+        assert "MACTRACK_VAULT_FOLDER" not in os.environ, os.environ["MACTRACK_VAULT_FOLDER"]
+        assert not (v.config / "config.toml").exists(), "a zn config.toml with no marker"
+    with local_zone("UTC"):
+        assert time.strftime("%Z", time.localtime(0)) == "UTC", time.tzname
+    assert dict(os.environ) == before, "local_zone() did not restore the environment"
+
+
+# MCT-003 AC112 — a vault path below TEST_HOME that is a symbolic link to a folder outside
+# TEST_HOME: vault_env() refuses it and writes nothing there; a link inside TEST_HOME is accepted
+def test_vault_env_refuses_link():
+    outside = Path(tempfile.mkdtemp(prefix="mactrack-outside-"))
+    link = TEST_HOME / "vault-link-out"
+    inner = TEST_HOME / "vault-link-in"
+    try:
+        assert not outside.resolve().is_relative_to(TEST_HOME.resolve()), outside
+        link.symlink_to(outside, target_is_directory=True)
+        before = dict(os.environ)
+        try:
+            with vault_env(vault=link):
+                pass
+            raise RuntimeError("vault_env() took a link to a folder outside TEST_HOME")
+        except AssertionError as e:
+            assert "not below TEST_HOME" in str(e), e
+        assert dict(os.environ) == before, "vault_env() changed the environment when it refused the vault"
+        assert list(outside.iterdir()) == [], list(outside.iterdir())
+        (TEST_HOME / "vault-target").mkdir()
+        inner.symlink_to(TEST_HOME / "vault-target", target_is_directory=True)
+        with vault_env(vault=inner):
+            assert os.environ["MACTRACK_VAULT"] == str(inner), os.environ["MACTRACK_VAULT"]
+    finally:
+        for p in (link, inner):
+            if p.is_symlink():
+                p.unlink()
+        shutil.rmtree(outside, ignore_errors=True)
+
+
+# MCT-003 AC111 — test_server.py is public: no string constant and no line in it has a literal path
+# below the home folder. The pattern is made from parts, so this test does not contain its own text.
+def test_no_home_paths_in_tests():
+    import ast
+
+    home = "/" + "home" + "/"
+    # A path that starts there, also after a space or a quote. A URL path such as /d2l/home/ is not a match.
+    pattern = re.compile(r"(?<![\w.~%-])" + re.escape(home))
+    src = Path(__file__).read_text()
+    found = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            text = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
+            if text.startswith(home) or pattern.search(text):
+                found.append(node.lineno)
+    found += [n for n, line in enumerate(src.splitlines(), 1) if pattern.search(line)]
+    assert not found, f"paths below the home folder at lines {sorted(set(found))}"
+    assert pattern.search("x " + home + "u/Notes") and not pattern.search("/d2l" + home + "6606")
 
 
 # AC9, AC10 — a store that cannot be read: each source gets `error` with the cause, and no request goes out

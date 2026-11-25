@@ -295,9 +295,11 @@ def merged_items(db):
         kept = next((k for k in out if same_assessment(k, r)), None)
         if kept is None:
             r["_sources"] = {r["source"]}
+            r["ids"] = [r["id"]]
             out.append(r)
             continue
         kept["_sources"].add(r["source"])
+        kept["ids"].append(r["id"])
         if kept.get("mark") is None and r.get("mark") is not None:
             # A mark only means something with its own out_of: take both from the same row.
             kept["mark"], kept["out_of"] = r["mark"], r.get("out_of")
@@ -310,6 +312,9 @@ def merged_items(db):
         apply_overrides(kept)
     for r in out:
         del r["_sources"]
+        # MCT-003 AC12: `ids` has the ids of all rows in the group. The visible `id` can change
+        # when a higher-priority row joins, but an earlier id stays in `ids`.
+        r["ids"].sort()
         if r["mark"] is not None:  # AC87: a marked item is done, a mark of 0 included
             r["done"] = True
     return sorted(out, key=lambda r: r["id"])
