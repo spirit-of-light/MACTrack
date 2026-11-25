@@ -7616,6 +7616,349 @@ def test_bridge_free_name():
             os.close(root)
 
 
+class count_lstat:
+    """Wrap sources.zennotes._lstat, and record (the real path of the folder, the name) of each call."""
+
+    def __init__(self, zn):
+        self.zn, self.calls = zn, []
+
+    def __enter__(self):
+        real = self.zn._lstat
+
+        def wrapper(dir_fd, name):
+            folder = os.readlink(f"/dev/fd/{dir_fd}") if sys.platform.startswith("linux") else None
+            self.calls.append((folder, name))
+            return real(dir_fd, name)
+        self.attr = replace_attr(self.zn, "_lstat", wrapper)
+        self.attr.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.attr.__exit__(*exc)
+
+    def names(self):
+        return sorted(name for _, name in self.calls)
+
+
+def make_files(folder, rel_paths, text="note\n"):
+    """Make each file of rel_paths (with its folders) below folder."""
+    for rel in rel_paths:
+        p = folder / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+
+def log_lines(log, part):
+    """Give the captured log lines that contain the text part."""
+    return [r.getMessage() for r in log.records if part in r.getMessage()]
+
+
+# MCT-003 AC52 scan part — scan() does exactly one _lstat() call for each entry below the bridge
+# folder, makes no other stat call, opens only folders, and reads no file
+def test_bridge_scan_stats():
+    from sources import zennotes as zn
+
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        make_files(bridge, ("Top.md", "notes.txt", "Course A/Lab 1.md", "Course A/Sub/Deep.md",
+                            "Course B/Quiz.md"))
+        (bridge / "Empty").mkdir()
+        entries = sorted(os.path.relpath(os.path.join(d, n), bridge)
+                         for d, ds, fs in os.walk(bridge) for n in ds + fs)
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            with count_lstat(zn) as counted, record_calls("stat") as stats, \
+                    record_calls("open") as opens, record_calls("read") as reads:
+                result = zn.scan(root)
+        finally:
+            os.close(root)
+        assert len(counted.calls) == len(entries) == 9, (counted.calls, entries)
+        assert counted.names() == sorted(Path(e).name for e in entries), counted.names()
+        assert len(stats.calls) == len(counted.calls), "a stat call outside _lstat()"
+        assert all(kw.get("follow_symlinks") is False for _, kw in stats.calls), stats.calls
+        assert all(args[1] & os.O_DIRECTORY for args, _ in opens.calls), "scan() opened a file"
+        assert len(opens.calls) == 4, opens.calls  # Course A, Course A/Sub, Course B, Empty
+        assert reads.calls == [], "scan() read a file"
+        assert result.error is False and result.skipped == [], result
+        got = ["/".join(f.path) for f in result.files]
+        assert got == ["Course A/Lab 1.md", "Course A/Sub/Deep.md", "Course B/Quiz.md",
+                       "Top.md", "notes.txt"], got
+        for f in result.files:
+            st = os.lstat(bridge.joinpath(*f.path))
+            assert (f.st.st_ino, f.st.st_mtime_ns, f.st.st_size) == (st.st_ino, st.st_mtime_ns, st.st_size)
+            assert f.name == f.path[-1]
+        # On Linux, /dev/fd shows that each call used the folder of the entry.
+        if sys.platform.startswith("linux"):
+            for folder, name in counted.calls:
+                assert os.path.exists(os.path.join(folder, name)), (folder, name)
+
+
+# MCT-003 AC63 scan part — scan() skips each symbolic link (to a file or a folder, inside or
+# outside the bridge folder) with one log line, and visits no entry below a linked folder
+def test_bridge_scan_skips_links():
+    from sources import zennotes as zn
+
+    outside = Path(tempfile.mkdtemp(prefix="outside-", dir=TEST_HOME))
+    make_files(outside, ("secret.md", "Inner/hidden.md"))
+    before = tree_state(outside)
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        make_files(bridge, ("Course/Lab.md",))
+        (bridge / "file-link.md").symlink_to(outside / "secret.md")
+        (bridge / "Course" / "dir-link").symlink_to(outside, target_is_directory=True)
+        (bridge / "inside-link").symlink_to(bridge / "Course", target_is_directory=True)
+        (bridge / "Course" / "note-link.md").symlink_to(bridge / "Course" / "Lab.md")
+        (bridge / "dead-link.md").symlink_to(bridge / "absent.md")
+        links = ["Course/dir-link", "Course/note-link.md", "dead-link.md", "file-link.md", "inside-link"]
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            with capture_log() as log, count_lstat(zn) as counted, record_calls("read") as reads:
+                result = zn.scan(root)
+            # read_note() does not read through a link at the name either (O_NOFOLLOW).
+            with capture_log() as log2, record_calls("read") as reads2:
+                assert zn.read_note(root, "file-link.md") is None
+        finally:
+            os.close(root)
+        assert result.error is False
+        assert ["/".join(f.path) for f in result.files] == ["Course/Lab.md"], result.files
+        assert sorted("/".join(p) for p in result.skipped) == links, result.skipped
+        for link in links:
+            assert len(log_lines(log, link)) == 1, (link, log.text())
+            assert "symbolic link" in log_lines(log, link)[0], log.text()
+        assert len(log.records) == len(links), log.text()
+        assert not {"secret.md", "Inner", "hidden.md"} & set(counted.names()), counted.names()
+        assert reads.calls == [] and reads2.calls == [], (reads.calls, reads2.calls)
+        assert len(log_lines(log2, "file-link.md")) == 1, log2.text()
+        assert "secret" not in log2.text().replace("file-link", "")
+    assert tree_state(outside) == before, tree_state(outside)
+
+
+# MCT-003 AC98 — read_note() skips a note with a second (hard) link before it reads a byte, and
+# writes one log line with the relative path; a note with one link is read
+def test_bridge_hard_link_skipped():
+    from sources import zennotes as zn
+
+    outside = Path(tempfile.mkdtemp(prefix="outside-", dir=TEST_HOME))
+    (outside / "target.md").write_bytes(b"---\nmactrack_id: fake-1\n---\noutside\n")
+    before = tree_state(outside)
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        make_files(bridge, ("Course/Own.md", "Course/Twin.md"))
+        os.link(outside / "target.md", bridge / "Course" / "Linked.md")
+        os.link(bridge / "Course" / "Twin.md", bridge / "Course" / "Twin copy.md")
+        vault_before = tree_state(v.vault)
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            result = zn.scan(root)
+            course = zn.open_dir(root, "Course")
+            try:
+                for name in ("Linked.md", "Twin.md", "Twin copy.md"):
+                    with capture_log() as log, record_calls("read") as reads:
+                        assert zn.read_note(course, name, ("Course", name)) is None, name
+                    assert reads.calls == [], (name, reads.calls)
+                    assert len(log.records) == 1, (name, log.text())
+                    assert f"Course/{name}" in log.text(), log.text()
+                    assert "outside" not in log.text() and "fake-1" not in log.text()
+                with capture_log() as log:
+                    note = zn.read_note(course, "Own.md", ("Course", "Own.md"))
+                assert note is not None and note.text == "note\n", note
+                assert note.st.st_nlink == 1 and log.records == [], log.text()
+            finally:
+                os.close(course)
+        finally:
+            os.close(root)
+        # The scan gives the hard-linked files as files; read_note() decides.
+        assert "Course/Linked.md" in ["/".join(f.path) for f in result.files]
+        assert tree_state(v.vault) == vault_before
+    assert tree_state(outside) == before, tree_state(outside)
+
+
+# MCT-003 AC99 — read_note() skips a note larger than 262144 bytes with no os.read call and one log
+# line; a note of exactly 262144 bytes is read, with no more than 262144 bytes in total
+def test_bridge_large_note():
+    from sources import zennotes as zn
+
+    assert zn.MAX_NOTE_BYTES == 262144
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        bridge.mkdir()
+        (bridge / "Big.md").write_bytes(b"x" * 262145)
+        (bridge / "Max.md").write_bytes(b"y" * 262144)
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            with capture_log() as log, record_calls("read") as reads:
+                assert zn.read_note(root, "Big.md") is None
+            assert reads.calls == [], reads.calls
+            assert len(log.records) == 1 and "Big.md" in log.text(), log.text()
+            with capture_log() as log, record_calls("read") as reads:
+                note = zn.read_note(root, "Max.md")
+            assert note is not None and note.text == "y" * 262144
+            assert log.records == [], log.text()
+            assert sum(args[1] for args, _ in reads.calls) <= 262144, reads.calls
+        finally:
+            os.close(root)
+        assert (bridge / "Big.md").read_bytes() == b"x" * 262145
+
+
+# MCT-003 AC100 — scan() visits a note at folder level 4 (a course folder is level 1); a folder at
+# level 5 gives one log line, and no entry below it is visited
+def test_bridge_depth_limit():
+    from sources import zennotes as zn
+
+    assert zn.MAX_DEPTH == 4
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        make_files(bridge, ("L1/L2/L3/L4/Level4.md", "L1/L2/L3/L4/L5/Level5.md",
+                            "L1/L2/L3/L4/Other5/L6/Level6.md", "L1/Level1.md"))
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            with capture_log() as log, count_lstat(zn) as counted:
+                result = zn.scan(root)
+            folder = zn.open_dir(root, "L1")
+            try:
+                for name in ("L2", "L3", "L4"):
+                    child = zn.open_dir(folder, name)
+                    os.close(folder)
+                    folder = child
+                note = zn.read_note(folder, "Level4.md")
+            finally:
+                os.close(folder)
+        finally:
+            os.close(root)
+        assert result.error is False
+        assert ["/".join(f.path) for f in result.files] == ["L1/L2/L3/L4/Level4.md", "L1/Level1.md"]
+        assert sorted("/".join(p) for p in result.skipped) == ["L1/L2/L3/L4/L5", "L1/L2/L3/L4/Other5"]
+        assert len(log.records) == 2, log.text()
+        assert len(log_lines(log, "L1/L2/L3/L4/L5")) == 1 and len(log_lines(log, "Other5")) == 1
+        assert not {"Level5.md", "L6", "Level6.md"} & set(counted.names()), counted.names()
+        assert note is not None and note.text == "note\n"
+
+
+# MCT-003 AC101 scan part — more than 5000 files and folders stop the scan with the error flag, one
+# log line, no stat of a note and no read; 5000 entries give no error
+def test_bridge_entry_limit():
+    from sources import zennotes as zn
+
+    assert zn.MAX_ENTRIES == 5000
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        bridge.mkdir()
+        for n in range(5000):
+            (bridge / f"n{n:04d}.md").write_bytes(b"")
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            with capture_log() as log:
+                result = zn.scan(root)
+            assert result.error is False and len(result.files) == 5000, (result.error, len(result.files))
+            assert log.records == [], log.text()
+            (bridge / "n5000.md").write_bytes(b"")
+            with capture_log() as log, count_lstat(zn) as counted, record_calls("read") as reads:
+                result = zn.scan(root)
+            assert result.error is True and result.files == [] and result.skipped == [], result.error
+            assert counted.calls == [] and reads.calls == [], (len(counted.calls), reads.calls)
+            assert len(log.records) == 1 and "5000" in log.text(), log.text()
+            # Folders count too: 4998 files, one folder and one file in it give 5000 entries,
+            # then one more file in the folder gives 5001.
+            for n in (4998, 4999, 5000):
+                os.unlink(bridge / f"n{n:04d}.md")
+            make_files(bridge, ("Course/a.md",))
+            assert zn.scan(root).error is False
+            make_files(bridge, ("Course/b.md",))
+            with capture_log() as log:
+                assert zn.scan(root).error is True
+            assert len(log.records) == 1, log.text()
+        finally:
+            os.close(root)
+
+
+# MCT-003 AC103 — read_note() reads a note again when its size or st_mtime_ns changes during the
+# read, and skips it with one log line after 3 reads that all changed
+def test_bridge_reread_on_change():
+    from sources import zennotes as zn
+
+    assert zn.MAX_READS == 3 and zn._after_read is None
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        bridge.mkdir()
+        note = bridge / "Note.md"
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        calls = []
+
+        def run(change):
+            def hook(dir_fd, name):
+                calls.append(name)
+                change(len(calls))
+            zn._after_read = hook
+            try:
+                with capture_log() as log:
+                    return zn.read_note(root, "Note.md", ("Note.md",)), log
+            finally:
+                zn._after_read = None
+
+        try:
+            # No change: one read.
+            note.write_text("---\ndue: 2026-12-01\n---\n")
+            got, log = run(lambda n: None)
+            assert calls == ["Note.md"] and got.text == "---\ndue: 2026-12-01\n---\n" and log.records == []
+
+            # A change of the size one time (an in-place write): two reads, the second text.
+            calls.clear()
+            note.write_text("---\ndue: 2026-12")
+
+            def finish(n):
+                if n == 1:
+                    with open(note, "a") as f:
+                        f.write("-01\n---\n")
+            got, log = run(finish)
+            assert len(calls) == 2, calls
+            assert got.text == "---\ndue: 2026-12-01\n---\n" and log.records == [], (got, log.text())
+
+            # A change of st_mtime_ns only, one time: two reads.
+            calls.clear()
+            st = note.stat()
+            got, log = run(lambda n: n == 1 and os.utime(note, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9)))
+            assert len(calls) == 2 and got is not None and log.records == [], (calls, log.text())
+
+            # A change at each read: 3 reads, then a skip with one log line.
+            calls.clear()
+            got, log = run(lambda n: note.write_text("x" * n))
+            assert got is None and len(calls) == 3, (got, calls)
+            assert len(log.records) == 1 and "Note.md" in log.text(), log.text()
+            assert "x" not in log.text().replace("Note.md", "").replace("changed", ""), log.text()
+        finally:
+            zn._after_read = None
+            os.close(root)
+
+
+# MCT-003 AC98, AC99 read part — read_note() skips an entry that is not a regular file (a FIFO, a
+# folder) and a note that is not UTF-8, with one log line each; scan() skips a FIFO
+def test_bridge_read_note_skips():
+    from sources import zennotes as zn
+
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        make_files(bridge, ("Folder/a.md",))
+        os.mkfifo(bridge / "pipe.md")
+        (bridge / "latin.md").write_bytes(b"caf\xe9\n")
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            with capture_log() as log:
+                result = zn.scan(root)
+            assert ["/".join(p) for p in result.skipped] == ["pipe.md"], result.skipped
+            assert len(log_lines(log, "pipe.md")) == 1, log.text()
+            for name in ("pipe.md", "Folder", "latin.md", "absent.md"):
+                with capture_log() as log:
+                    assert zn.read_note(root, name) is None, name
+                assert len(log.records) == 1 and name in log.text(), (name, log.text())
+            for name in ("..", "a/b"):
+                with capture_log() as log:
+                    assert zn.read_note(root, name) is None, name
+                assert len(log.records) == 1, log.text()
+        finally:
+            os.close(root)
+        assert (bridge / "latin.md").read_bytes() == b"caf\xe9\n"
+
+
 
 if __name__ == "__main__":
     failed = 0

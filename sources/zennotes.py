@@ -17,10 +17,17 @@ folder with O_DIRECTORY | O_NOFOLLOW, relative to the descriptor of its parent. 
 folder that a program changes to a symbolic link after the open does not send a write out of the
 bridge folder. write_atomic() writes a note through a temporary file in the same folder and a rename.
 
+The scan and the reads (AC52, AC63, AC98-AC101, AC103, plan decision 16): scan() walks the bridge
+folder through folder descriptors, with one _lstat() call for each entry. It skips each symbolic link
+and each folder above MAX_DEPTH, and it stops above MAX_ENTRIES files and folders. read_note() reads
+one note with O_NOFOLLOW and at most MAX_NOTE_BYTES bytes. It skips a hard-linked note and a large
+note before it reads a byte, and it reads again when the note changes during the read.
+
 This module does not import server.py, and uses the standard library only (MCT-001 AC1).
 A reason from config() contains no value of a variable, so a log line with it shows no path.
 """
 import errno
+import logging
 import os
 import secrets
 import stat
@@ -46,15 +53,25 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 TEMP_PREFIX = ".mactrack-"  # a temporary file of write_atomic() is .mactrack-<random>.tmp (AC20)
 TEMP_SUFFIX = ".tmp"
 MAX_COPIES = 10000  # free_name() gives at most `<name> (MAX_COPIES).md`
+MAX_NOTE_BYTES = 262144  # read_note() skips a larger note and reads no more bytes (AC99)
+MAX_DEPTH = 4  # scan() enters no folder above this level; a course folder is level 1 (AC100)
+MAX_ENTRIES = 5000  # scan() stops with an error above this number of files and folders (AC101)
+MAX_READS = 3  # read_note() skips a note that changes during each of these reads (AC103)
+
+log = logging.getLogger("mactrack.zennotes")
 
 # True when this platform does each folder access relative to a folder descriptor. The value comes
 # at import, so a test that wraps an os function does not change it.
 DIR_FD_OK = ({os.open, os.mkdir, os.rename, os.unlink, os.stat} <= os.supports_dir_fd
-             and os.stat in os.supports_follow_symlinks)
+             and os.stat in os.supports_follow_symlinks and os.scandir in os.supports_fd)
 
 # The test hook of AC97: when it is not None, write_atomic() calls _before_write(dir_fd, name) after
 # the caller opened the folder and before the write in it.
 _before_write = None
+
+# The test hook of AC103: when it is not None, read_note() calls _after_read(dir_fd, name) after each
+# read and before the second os.fstat.
+_after_read = None
 
 
 class Config(namedtuple("Config", "vault folder readback")):
@@ -269,3 +286,174 @@ def free_name(dir_fd, name, owned=()):
         except FileNotFoundError:
             return candidate
     raise FileExistsError(errno.EEXIST, "no free file name")
+
+
+class ScanFile(namedtuple("ScanFile", "path st")):
+    """A regular file that scan() found. path is the tuple of the components below the bridge
+    folder (the folders, then the file name). st is the stat result of _lstat()."""
+
+    @property
+    def name(self):
+        return self.path[-1]
+
+
+class Scan(namedtuple("Scan", "files skipped error")):
+    """The result of scan(). files is the list of ScanFile in sort order. skipped is the list of the
+    paths (tuples of components) of the entries that scan() did not use: a symbolic link, a folder
+    above MAX_DEPTH, a folder that it could not open, and an entry that is not a file or a folder.
+    error is True above MAX_ENTRIES files and folders; then files and skipped are empty (AC101)."""
+
+
+class _TooMany(Exception):
+    """scan() found more than MAX_ENTRIES files and folders."""
+
+
+def show(path):
+    """Give the text of a relative path (a tuple of components) for a log line. repr() shows each
+    control character as an escape, so a file name cannot add a line to the log."""
+    return repr("/".join(path))
+
+
+def _lstat(dir_fd, name):
+    """Give the stat result of the entry `name` in the folder of dir_fd. A symbolic link is not
+    followed. scan() gets the stat of each entry through this function only (AC52)."""
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def _walk(dir_fd, prefix, level, files, skipped, count):
+    """Add the files below the folder of dir_fd (at `level`, path `prefix`) to files and skipped.
+    count is a list with the number of entries that the scan visited. Raise _TooMany above
+    MAX_ENTRIES, before a stat of the entry above the maximum."""
+    names = []
+    with os.scandir(dir_fd) as entries:
+        for entry in entries:
+            count[0] += 1
+            if count[0] > MAX_ENTRIES:
+                raise _TooMany()
+            names.append(entry.name)
+    for name in sorted(names):
+        path = prefix + (name,)
+        try:
+            st = _lstat(dir_fd, name)
+        except FileNotFoundError:
+            continue  # a program removed it after os.scandir
+        if stat.S_ISLNK(st.st_mode):
+            log.warning("zennotes: skipped symbolic link %s", show(path))
+            skipped.append(path)
+        elif stat.S_ISDIR(st.st_mode):
+            if level + 1 > MAX_DEPTH:
+                log.warning("zennotes: skipped folder %s, above level %d", show(path), MAX_DEPTH)
+                skipped.append(path)
+                continue
+            try:
+                child = open_dir(dir_fd, name)
+            except (OSError, ValueError) as e:
+                # A program changed the folder to a link or removed it after the stat.
+                log.warning("zennotes: skipped folder %s: %s", show(path), type(e).__name__)
+                skipped.append(path)
+                continue
+            try:
+                _walk(child, path, level + 1, files, skipped, count)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(st.st_mode):
+            files.append(ScanFile(path, st))
+        else:
+            log.warning("zennotes: skipped %s, not a file or a folder", show(path))
+            skipped.append(path)
+
+
+def scan(root_fd):
+    """Walk the bridge folder of root_fd (from open_root()) and give a Scan.
+
+    The walk uses os.scandir on folder descriptors and open_dir() for each folder, so it never goes
+    through a symbolic link. It gets the stat of each entry with exactly one _lstat() call (AC52).
+    It skips each symbolic link, to a file or a folder, with one log line (AC63). The files directly
+    in the bridge folder are at level 0, and a course folder is level 1. A folder above MAX_DEPTH is
+    not entered, with one log line (AC100). Above MAX_ENTRIES files and folders that the walk visits,
+    the scan stops with one log line and gives error True and no file (AC101). The scan reads no
+    file. The caller keeps root_fd open and closes it."""
+    files, skipped = [], []
+    try:
+        _walk(root_fd, (), 0, files, skipped, [0])
+    except _TooMany:
+        log.error("zennotes: more than %d files and folders in the bridge folder, no note read",
+                  MAX_ENTRIES)
+        return Scan([], [], True)
+    return Scan(files, skipped, False)
+
+
+def _read_max(fd):
+    """Read the file of fd from its start, to its end or to MAX_NOTE_BYTES bytes, whichever is first."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks, size = [], 0
+    while size < MAX_NOTE_BYTES:
+        chunk = os.read(fd, MAX_NOTE_BYTES - size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
+class Note(namedtuple("Note", "text st")):
+    """A note that read_note() read. text is the UTF-8 text. st is the os.fstat result after the
+    last read."""
+
+
+def read_note(dir_fd, name, path=None):
+    """Read the note `name` in the folder of dir_fd, and give a Note, or None when the note is skipped.
+
+    path is the relative path (a tuple of components) for the log lines; the default is (name,).
+    The open uses O_NOFOLLOW, so a symbolic link is not read, and O_NONBLOCK, so a FIFO does not
+    stop the run. Each skip writes one log line with the relative path:
+    - an entry that the open refuses or that is not a regular file;
+    - a file with st_nlink above 1 (a hard link), before a read (AC98);
+    - a file larger than MAX_NOTE_BYTES, before a read (AC99);
+    - a note that changed during each of MAX_READS reads (AC103): a read is good only when the
+      st_size and st_mtime_ns of os.fstat before and after the read are the same, and the read
+      gave st_size bytes;
+    - a note that is not UTF-8 text.
+    The function reads at most MAX_NOTE_BYTES bytes in each read, and it writes nothing."""
+    path = (name,) if path is None else tuple(path)
+    try:
+        _check_name(name)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except (OSError, ValueError) as e:
+        log.warning("zennotes: skipped note %s: %s", show(path), type(e).__name__)
+        return None
+    try:
+        for _ in range(MAX_READS):
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                log.warning("zennotes: skipped %s, not a regular file", show(path))
+                return None
+            if before.st_nlink > 1:
+                log.warning("zennotes: skipped note %s, it has more than one link", show(path))
+                return None
+            if before.st_size > MAX_NOTE_BYTES:
+                log.warning("zennotes: skipped note %s, larger than %d bytes", show(path),
+                            MAX_NOTE_BYTES)
+                return None
+            data = _read_max(fd)
+            if _after_read is not None:
+                _after_read(dir_fd, name)
+            after = os.fstat(fd)
+            if ((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+                    and len(data) == after.st_size):
+                if after.st_nlink > 1:
+                    log.warning("zennotes: skipped note %s, it has more than one link", show(path))
+                    return None
+                break
+        else:
+            log.warning("zennotes: skipped note %s, it changed during %d reads", show(path),
+                        MAX_READS)
+            return None
+    finally:
+        os.close(fd)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        log.warning("zennotes: skipped note %s, not UTF-8 text", show(path))
+        return None
+    return Note(text, after)
