@@ -6482,6 +6482,220 @@ def test_sync_avenue_ok_kept_on_replay_problem():
             assert_log_safe(text)
 
 
+# ---- Plan MCT-003 Step 2: the flat frontmatter reader with the zn reader rules ------------------
+# The reader follows ParseFrontmatterFields, Unquote and Frontmatter of zn (internal/vault/parse.go).
+# Each field is a list of strings, as in zn: a scalar is a list with one item.
+
+# MCT-003 decision 10 — plain, quoted, flow list, block list, empty value, comment line; LF and CRLF
+def test_fm_read_flat():
+    from sources import frontmatter as fm
+
+    lines = [
+        "---",
+        "title: Plain title",
+        'quoted: "Q v"',
+        "single: 'S v'",
+        "flow: [a, 'b', \"c\", , \"\"]",
+        "tags:",
+        "  - x",
+        '  - "y"',
+        "  # a comment in the list",
+        "  - z",
+        "empty:",
+        "# comment: not a key",
+        "",
+        "num: 12",
+        "date: 2026-01-02",
+        "---",
+        "body line",
+        "",
+    ]
+    expected = {
+        "title": ["Plain title"], "quoted": ["Q v"], "single": ["S v"], "flow": ["a", "b", "c"],
+        "tags": ["x", "y", "z"], "empty": [], "num": ["12"], "date": ["2026-01-02"],
+    }
+    for end in ("\n", "\r\n"):
+        text = end.join(lines)
+        fields, fenced = fm.read(text)
+        assert fields == expected, (repr(end), fields)
+        assert fenced is True, repr(end)
+        block, body, fenced = fm.split(text)
+        assert body == "body line" + end, (repr(end), body)
+        assert fenced is True and len(block) == 14, (repr(end), block)
+    # A value that looks like a number or a date stays text. first() gives the first item, as zn
+    # firstScalar does, and "" for an empty list.
+    fields, _ = fm.read("\n".join(lines))
+    assert fm.first(fields["num"]) == "12" and fm.first(fields["flow"]) == "a", fields
+    assert fm.first(fields["empty"]) == "", fields
+    # A text with no frontmatter gives no fields, no block and the full text as the body.
+    for text in ("no frontmatter\n", "", "--- \ntitle: a\n---\n", "x\n---\ntitle: a\n---\n", "---"):
+        assert fm.read(text) == ({}, False), repr(text)
+        assert fm.split(text) == (None, text, False), repr(text)
+    # An empty frontmatter.
+    assert fm.read("---\n---\nbody") == ({}, True)
+    assert fm.split("---\r\n---\r\nbody") == ([], "body", True)
+
+
+# MCT-003 AC114, AC115 — keys in lower case, Unquote, lists, the last of two equal keys,
+# the task tag and the lower-case page-type key
+def test_fm_read_zn_rules():
+    from sources import frontmatter as fm
+
+    def one(line):
+        fields, fenced = fm.read("---\n" + line + "\n---\n")
+        assert fenced, line
+        return fields
+
+    assert one("Due: 2026-01-02") == {"due": ["2026-01-02"]}
+    assert one("STATUS : done") == {"status": ["done"]}
+    # Unquote: the spaces at the two ends, then one pair of the same quote. No escape.
+    assert one("title:  \t spaced  value \t ") == {"title": ["spaced  value"]}
+    assert one('title: "a"') == {"title": ["a"]}
+    assert one("title: ' a '") == {"title": [" a "]}
+    assert one("title: \"'a'\"") == {"title": ["'a'"]}
+    assert one("title: \"a'") == {"title": ["\"a'"]}
+    assert one('title: "') == {"title": ['"']}
+    assert one('title: ""') == {"title": [""]}
+    assert one(r'title: "a\nb"') == {"title": ["a\\nb"]}
+    assert one(r"title: 'it''s'") == {"title": ["it''s"]}
+    # The spaces are the spaces of Go strings.TrimSpace: U+00A0 and U+3000 go, U+001F stays.
+    assert one("title:  a　") == {"title": ["a"]}
+    assert one("title: a\x1f") == {"title": ["a\x1f"]}
+    # A list is found before the quotes go: '[a]' is text, [a, b] is a list. zn splits at each
+    # comma and reads no quote around an item with a comma.
+    assert one("x: '[a]'") == {"x": ["[a]"]}
+    assert one("x: [a, b]") == {"x": ["a", "b"]}
+    assert one('x: ["a, b"]') == {"x": ['"a', 'b"']}
+    assert one("x: []") == {"x": []}
+    # The last of two equal keys wins, and the note is not refused.
+    assert one("due: 2026-01-01\nDue: 2026-02-02") == {"due": ["2026-02-02"]}
+    assert one("tags:\n  - a\ntags: [b]") == {"tags": ["b"]}
+    assert one("tags: [b]\nTags:\n  - c") == {"tags": ["c"]}
+    # The `-` items of tags, and the task tag after lower case and one leading `#`.
+    fields = one("tags:\n  - Work\n  - '#TASK'\n\t- x")
+    assert fields == {"tags": ["Work", "#TASK", "x"]}, fields
+    assert fm.has_task_tag(fields)
+    for tags, task in (("[task]", True), ("Task", True), ("'#task'", True), ("[a, '#Task']", True),
+                       ("'##task'", False), ("tasks", False), ("task, work", False), ("[]", False)):
+        assert fm.has_task_tag(one("tags: " + tags)) == task, tags
+    assert not fm.has_task_tag({})
+    # zn reads no `- ` item at the start of a line as a list item.
+    assert one("tags:\n- task") == {"tags": []}
+    # Only the key `page-type` in lower case gives the note type, with exactly one value.
+    for block, want, result in (
+        ("page-type: task", "task", True),
+        ("page-type: 'task'", "task", True),
+        ("page-type: [task]", "task", True),
+        ("page-type:\n  - task", "task", True),
+        ("page-type: event", "task", False),
+        ("page-type: event", "event", True),
+        ("Page-Type: task", "task", False),
+        ("page-type: [task, event]", "task", False),
+        ("page-type: Task", "task", False),
+        ("page-type: task\npage-type: event", "task", False),
+        ("title: a", "task", False),
+    ):
+        text = "---\n" + block + "\n---\n"
+        assert fm.has_page_type(text, want) == result, (block, want)
+    assert one("Page-Type: task") == {"page-type": ["task"]}
+    assert not fm.has_page_type("page-type: task\n", "task")
+
+
+# MCT-003 AC83 read part — the reader splits lines only at `\n` and removes the `\r` at the line end
+def test_fm_read_lines():
+    from sources import frontmatter as fm
+
+    text = ("---\r\n"
+            "title: a b c\r\n"
+            "note: c\vd\fe\x85f\x1cg\x1dh\x1ei\r\n"
+            "mid: f\rg\r\n"
+            "x: e\r\r\n"
+            "---\r\n"
+            "body\r\n")
+    fields, fenced = fm.read(text)
+    assert fenced
+    assert fields == {
+        "title": ["a b c"],
+        "note": ["c\vd\fe\x85f\x1cg\x1dh\x1ei"],
+        "mid": ["f\rg"],
+        "x": ["e"],
+    }, fields
+    block, body, _ = fm.split(text)
+    assert len(block) == 4 and body == "body\r\n", (block, body)
+    # A \v or U+2028 at the start of a line does not make the line indented.
+    assert fm.read("---\ntitle: a\n \n---\n") == ({"title": ["a"]}, True)
+
+
+# MCT-003 AC71 reader part — the flat reader refuses what it cannot read; zn reads a duplicate key
+# and an unclosed quote on one line, so the reader does not refuse them (AC115)
+def test_fm_refuses_unreadable():
+    from sources import frontmatter as fm
+
+    refused = {
+        "nested map": "parent:\n  child: fake-value",
+        "nested map after a list item": "tags:\n  - a\n  child: fake-value",
+        "| block": "body: |\n  fake-value",
+        "|- block": "body: |-\n  fake-value",
+        "> block": "body: >\n  fake-value\n  fake-more",
+        ">+2 block": "body: >+2\n  fake-value",
+        "| block with no line": "body: | # comment",
+        "| block in a list": "tags:\n  - |\n    fake-value",
+        "multi-line flow list": "tags: [fake-value,\n  b]",
+        "multi-line flow list at the start of the line": "tags: [fake-value,\nb]",
+        "multi-line quoted value": 'title: "fake-value\n  more"',
+        "multi-line quoted value at the start of the line": 'title: "fake-value\nmore"',
+        "multi-line plain value": "title: fake-value\n  more",
+        "continued list item": "tags:\n  - fake-value\n    more",
+        "indented key": "  title: fake-value",
+    }
+    for name, block in refused.items():
+        text = "---\n" + block + "\n---\nbody\n"
+        for t in (text, text.replace("\n", "\r\n")):
+            try:
+                fields = fm.read(t)
+            except fm.FrontmatterError as e:
+                assert "fake-value" not in str(e), (name, str(e))
+                assert isinstance(e, ValueError), name
+            else:
+                raise AssertionError(f"{name}: not refused: {fields}")
+    # No end fence: the reader also refuses what it cannot read.
+    try:
+        fm.read("---\ntitle: a\nparent:\n  child: b\n")
+    except fm.FrontmatterError:
+        pass
+    else:
+        raise AssertionError("nested map with no end fence: not refused")
+    # zn reads these lines, so the reader does not refuse them.
+    assert fm.read("---\ndue: a\ndue: b\n---\n") == ({"due": ["b"]}, True)
+    assert fm.read('---\ntitle: "abc\n---\n') == ({"title": ['"abc']}, True)
+    assert fm.read("---\ntitle: 'abc\"\n---\n") == ({"title": ["'abc\""]}, True)
+    assert fm.read("---\ntitle: a: b\n---\n") == ({"title": ["a: b"]}, True)
+    assert fm.read("---\ntitle: |a\n---\n") == ({"title": ["|a"]}, True)
+    assert fm.read("---\ntitle: '|'\n---\n") == ({"title": ["|"]}, True)
+    assert fm.read("---\ntags: [a]\n  # comment\n---\n") == ({"tags": ["a"]}, True)
+
+
+# MCT-003 decision 10, AC68 — `fenced` is false when the frontmatter has no end fence
+def test_fm_end_fence():
+    from sources import frontmatter as fm
+
+    for text in ("---\ntitle: a\nstatus: done\n", "---\r\ntitle: a\r\nstatus: done"):
+        assert fm.read(text) == ({"title": ["a"], "status": ["done"]}, False), repr(text)
+        block, body, fenced = fm.split(text)
+        assert body == "" and fenced is False, repr(text)
+        assert [line.rstrip("\r") for line in block if line] == ["title: a", "status: done"], block
+    assert fm.read("---\n") == ({}, False)
+    assert fm.split("---\n") == ([""], "", False)
+    # The end fence can be the last line with no line end.
+    assert fm.read("---\ntitle: a\n---") == ({"title": ["a"]}, True)
+    assert fm.split("---\ntitle: a\n---") == (["title: a"], "", True)
+    # As in zn, the frontmatter ends at the first line that starts with `---`, and the body
+    # starts after these three characters and one line end.
+    assert fm.split("---\ntitle: a\n----\nb: c\n---\n") == (["title: a"], "-\nb: c\n---\n", True)
+    assert fm.split("---\ntitle: a\n---\n---\n") == (["title: a"], "---\n", True)
+    assert fm.split("---\ntitle: a\n---\n\nbody") == (["title: a"], "\nbody", True)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
