@@ -65,11 +65,19 @@ def merge(*groups):
 
     For a browser cookie, `updated` is its last_update_utc; for a session.json cookie, it is the
     received time. When two times are equal, the cookie of the earlier group wins, so give the
-    browser cookies first."""
+    browser cookies first. In one group, a later cookie wins over an earlier cookie with the same time:
+    two Set-Cookie headers of one response have the same received time, and the last header applies."""
     best = {}
     for group in groups:
+        mine = {}  # the cookies of this group
         for c in group:
             key = (c.host, c.name, c.path)
+            if key in mine:
+                if c.updated >= mine[key].updated:
+                    mine[key] = c
+            else:
+                mine[key] = c
+        for key, c in mine.items():
             if key not in best or c.updated > best[key].updated:
                 best[key] = c
     return list(best.values())

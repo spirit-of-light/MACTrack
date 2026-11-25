@@ -3313,6 +3313,27 @@ def test_cookie_merge_newer_wins():
             == ["fake-first"]
 
 
+# AC16 (review finding) — two Set-Cookie headers for one cookie in one response have the same received
+# time; session.json keeps the later one, as the cookie jar does
+def test_session_keeps_last_set_cookie():
+    from sources import store
+    from sources.client import Client
+
+    pairs = (["x=; Max-Age=0; Path=/", "x=fake-new; Path=/"],  # clear, then set: keep fake-new
+             ["x=fake-new; Path=/", "x=; Max-Age=0; Path=/"])  # set, then clear: keep nothing
+    for headers, want in zip(pairs, ({"x": "fake-new"}, {})):
+        web = FakeWeb({("GET", "https://avenue.mcmaster.ca/sso"): web_reply(200, cookies=headers)})
+        client = Client(transport=web, clock=Clock())
+        client.get("https://avenue.mcmaster.ca/sso")
+        assert {c.name: c.value for c in client.cookies()} == want, headers
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "session.json")
+            store.write_session([st_cookie("x", "fake-old", QB_UPDATED - 600)], path, now=QB_UPDATED)
+            store.update_session(client.received, path, now=QB_UPDATED + 5)
+            got = {c.name: c.value for c in store.load_session(path, now=QB_UPDATED + 5)}
+            assert got == want, (headers, got)
+
+
 # ---- Spec MCT-001 Step 5: the HTTP client ---------------------------------------------------------
 # All replies come from a fake transport. No test sends a request to a site (AC60).
 
