@@ -51,7 +51,8 @@ SITES = {
     # to the SimpleSAMLphp ACS on avenue.mcmaster.ca.
     "avenue": Site(AVENUE_START, "avenue.cllmcmaster.ca", ("/d2l/home", "/d2l/home/"),
                    frozenset({"avenue.mcmaster.ca"})),
-    # The childsmath chain was not probed. It is an OAuth code flow, so it has no SAML form on other hosts.
+    # The childsmath chain is an OAuth code flow with no SAML form. The live check of 2026-11-24 found:
+    # Entra authorize -> /childsa/forms/main_login.php -> /childsa/forms/main_intro.php.
     "childsmath": Site(CHILDSMATH_START, "www.childsmath.ca", ("/childsa/forms/main_intro.php",),
                        frozenset({"www.childsmath.ca"})),
 }
