@@ -7264,6 +7264,358 @@ def test_store_bridge_path():
     assert not Path(store.bridge_path()).resolve().is_relative_to(ROOT), store.bridge_path()
 
 
+def tree_state(folder):
+    """Give {relative path: (bytes or link target, st_mtime_ns)} for each entry below folder, with
+    no link followed. A folder gives None as its bytes."""
+    state = {}
+    for dirpath, dirnames, filenames in os.walk(folder):
+        for n in dirnames + filenames:
+            p = os.path.join(dirpath, n)
+            st = os.lstat(p)
+            if os.path.islink(p):
+                data = ("link", os.readlink(p))
+            elif os.path.isdir(p):
+                data = None
+            else:
+                data = Path(p).read_bytes()
+            state[os.path.relpath(p, folder)] = (data, st.st_mtime_ns)
+    return state
+
+
+def bridge_temps(folder):
+    """Give the names of the temporary files of write_atomic() below folder."""
+    return sorted(n for _, _, files in os.walk(folder) for n in files
+                  if n.startswith(".mactrack-") and n.endswith(".tmp"))
+
+
+# MCT-003 AC16 folder part, AC17 link part, AC97 open part — open_root() opens the vault and each
+# component of the bridge folder with O_DIRECTORY | O_NOFOLLOW, makes an absent component, and
+# refuses a component that is a symbolic link, inside or outside the vault
+def test_bridge_open_root():
+    from sources import zennotes as zn
+
+    assert zn.DIR_FD_OK, "this platform has no dir_fd access"
+    with vault_env(folder="School/Notes") as v:
+        cfg, why = zn.config()
+        assert why is None, why
+        fd = zn.open_root(cfg.vault, cfg.folder)
+        try:
+            bridge = v.vault / "School" / "Notes"
+            assert bridge.is_dir() and not bridge.is_symlink(), sorted(v.vault.iterdir())
+            assert os.path.samestat(os.fstat(fd), os.stat(bridge)), "open_root() gave another folder"
+        finally:
+            os.close(fd)
+        fd = zn.open_root(cfg.vault, "School/Notes")  # an existing folder, and a folder value
+        try:
+            assert os.path.samestat(os.fstat(fd), os.stat(bridge))
+        finally:
+            os.close(fd)
+        assert sorted(p.name for p in v.vault.rglob("*")) == ["Notes", "School"]
+
+    outside = Path(tempfile.mkdtemp(prefix="outside-", dir=TEST_HOME))
+    (outside / "keep.md").write_text("outside\n")
+    before = tree_state(outside)
+    cases = (
+        ("MACTrack", lambda vault: (vault / "MACTrack").symlink_to(outside, target_is_directory=True)),
+        ("MACTrack/Sub", lambda vault: (vault / "MACTrack").symlink_to(outside, target_is_directory=True)),
+        ("School/Notes", lambda vault: ((vault / "Real").mkdir(),
+                                        (vault / "School").symlink_to(vault / "Real", target_is_directory=True))),
+        ("School/Notes", lambda vault: ((vault / "School").mkdir(),
+                                        (vault / "School" / "Notes").symlink_to(outside, target_is_directory=True))),
+        ("MACTrack", lambda vault: (vault / "MACTrack").symlink_to(outside / "absent")),
+        ("MACTrack", lambda vault: (vault / "MACTrack").symlink_to(vault / "absent")),
+    )
+    for value, prepare in cases:
+        with vault_env(folder=value) as v:
+            prepare(v.vault)
+            vault_before = tree_state(v.vault)
+            cfg, why = zn.config()
+            try:
+                os.close(zn.open_root(cfg.vault, cfg.folder))
+                raise RuntimeError(f"open_root() opened {value} through a link")
+            except OSError:
+                pass
+            assert tree_state(v.vault) == vault_before, (value, tree_state(v.vault))
+            assert tree_state(outside) == before, (value, tree_state(outside))
+            assert not (outside / "absent").exists() and not (v.vault / "absent").exists(), value
+    # A file at the name of the bridge folder is refused, and its bytes do not change.
+    with vault_env() as v:
+        (v.vault / "MACTrack").write_text("a file\n")
+        try:
+            os.close(zn.open_root(str(v.vault), ("MACTrack",)))
+            raise RuntimeError("open_root() opened a file")
+        except NotADirectoryError:
+            pass
+        assert (v.vault / "MACTrack").read_text() == "a file\n"
+    # The vault itself must be the real path: a vault path that is a link is refused.
+    with vault_env() as v:
+        link = v.vault.parent / "vault-link"
+        link.symlink_to(v.vault, target_is_directory=True)
+        try:
+            os.close(zn.open_root(str(link), ("MACTrack",)))
+            raise RuntimeError("open_root() opened the vault through a link")
+        except OSError:
+            pass
+        assert list(v.vault.iterdir()) == [], sorted(v.vault.iterdir())
+    # Bad folder values and bad names are refused before a file access.
+    with vault_env() as v:
+        for folder in ("../fake-x", "/fake-abs", "", ("..",), ("a/b",), ("",), ("fake\0x",), ()):
+            with no_fs_access() as fs:
+                try:
+                    zn.open_root(str(v.vault), folder)
+                    raise RuntimeError(f"open_root() took {folder!r}")
+                except ValueError as e:
+                    assert str(e) in (zn.BAD_FOLDER, zn.BAD_NAME), (folder, e)
+            assert fs.calls() == {}, (folder, fs.calls())
+        root = os.open(v.vault, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for name in ("", ".", "..", "a/b", "../x", "x\0y", None):
+                try:
+                    zn.open_dir(root, name, make=True)
+                    raise RuntimeError(f"open_dir() took {name!r}")
+                except ValueError as e:
+                    assert str(e) == zn.BAD_NAME, (name, e)
+            try:
+                zn.open_dir(root, "Absent")
+                raise RuntimeError("open_dir() opened an absent folder")
+            except FileNotFoundError:
+                pass
+            assert list(v.vault.iterdir()) == [], "open_dir() with make=False made a folder"
+            fd = zn.open_dir(root, "Course", make=True)
+            os.close(fd)
+            assert (v.vault / "Course").is_dir()
+        finally:
+            os.close(root)
+    assert tree_state(outside) == before, tree_state(outside)
+
+
+# MCT-003 AC20 file part — write_atomic() writes through .mactrack-<random>.tmp in the target folder
+# and os.replace with the folder descriptor; no temporary file stays after a success or an error;
+# a symbolic link or a hard link at the name does not change the file of the other name
+def test_bridge_write_atomic():
+    from sources import zennotes as zn
+
+    outside = Path(tempfile.mkdtemp(prefix="outside-", dir=TEST_HOME))
+    (outside / "target.md").write_bytes(b"outside\n")
+    (outside / "linked.md").write_bytes(b"linked\n")
+    with vault_env() as v:
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        bridge = v.vault / "MACTrack"
+        try:
+            course = zn.open_dir(root, "Course", make=True)
+            folder = bridge / "Course"
+            try:
+                text = "---\r\ntitle: Café 漢\r\n---\r\nbody\n"
+                with record_calls("open") as opens, record_calls("replace") as replaces:
+                    assert zn.write_atomic(course, "Note.md", text) is None
+                assert (folder / "Note.md").read_bytes() == text.encode("utf-8")
+                assert sorted(os.listdir(folder)) == ["Note.md"], os.listdir(folder)
+                temp_opens = [(a, k) for a, k in opens.calls if str(a[0]).startswith(".mactrack-")]
+                assert len(temp_opens) == 1, opens.calls
+                (temp, flags, *_), kw = temp_opens[0]
+                assert re.fullmatch(r"\.mactrack-[0-9a-f]{16}\.tmp", temp), temp
+                assert kw.get("dir_fd") == course, kw
+                need = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+                assert flags & need == need, flags
+                assert replaces.calls == [((temp, "Note.md"), {"src_dir_fd": course, "dst_dir_fd": course})], replaces.calls
+
+                # A second write puts a new file at the name.
+                old = os.stat(folder / "Note.md")
+                zn.write_atomic(course, "Note.md", "new\n")
+                assert (folder / "Note.md").read_text() == "new\n"
+                assert not os.path.samestat(old, os.stat(folder / "Note.md"))
+
+                # An OSError from os.replace: the old note stays, and no temporary file stays.
+                def no_replace(args):
+                    raise OSError(5, "fake replace error")
+                for name in ("Note.md", "Fresh.md"):
+                    with record_calls("replace", fail=no_replace):
+                        try:
+                            zn.write_atomic(course, name, "lost\n")
+                            raise RuntimeError("write_atomic() hid the error")
+                        except OSError as e:
+                            assert "fake replace error" in str(e), e
+                    assert bridge_temps(bridge) == [], bridge_temps(bridge)
+                    assert sorted(os.listdir(folder)) == ["Note.md"], os.listdir(folder)
+                    assert (folder / "Note.md").read_text() == "new\n"
+
+                # A write that fails half way (a full disk after the first part), and an fsync error.
+                real_write = os.write
+                seen = []
+
+                def half_write(fd, data):
+                    if seen:
+                        raise OSError(28, "fake no space")
+                    seen.append(fd)
+                    return real_write(fd, bytes(data[:len(data) // 2]))
+                os.write = half_write
+                try:
+                    zn.write_atomic(course, "Note.md", "x" * 10000)
+                    raise RuntimeError("write_atomic() hid the error")
+                except OSError as e:
+                    assert "fake no space" in str(e), e
+                finally:
+                    os.write = real_write
+                assert len(seen) == 1, seen
+                def no_fsync(args):
+                    raise OSError(5, "fake fsync")
+                with record_calls("fsync", fail=no_fsync):
+                    try:
+                        zn.write_atomic(course, "Note.md", "y\n")
+                        raise RuntimeError("write_atomic() hid the error")
+                    except OSError as e:
+                        assert "fake fsync" in str(e), e
+                assert bridge_temps(bridge) == [] and sorted(os.listdir(folder)) == ["Note.md"], os.listdir(folder)
+                assert (folder / "Note.md").read_text() == "new\n"
+
+                # A symbolic link at the name (to a file, and to an absent file) is not written
+                # through, and stays a link.
+                outside_before = tree_state(outside)
+                (folder / "Link.md").symlink_to(outside / "target.md")
+                (folder / "Dangling.md").symlink_to(outside / "absent.md")
+                for name in ("Link.md", "Dangling.md"):
+                    try:
+                        zn.write_atomic(course, name, "through\n")
+                        raise RuntimeError(f"write_atomic() wrote {name}")
+                    except OSError:
+                        pass
+                    assert (folder / name).is_symlink(), name
+                assert tree_state(outside) == outside_before, tree_state(outside)
+                assert not (outside / "absent.md").exists()
+                # A folder at the name is not replaced.
+                (folder / "Dir.md").mkdir()
+                try:
+                    zn.write_atomic(course, "Dir.md", "x\n")
+                    raise RuntimeError("write_atomic() wrote over a folder")
+                except OSError:
+                    pass
+                assert (folder / "Dir.md").is_dir() and bridge_temps(bridge) == []
+
+                # A hard link: the rename puts a new file at the name, and the other link keeps its
+                # bytes and its st_mtime_ns.
+                os.link(outside / "linked.md", folder / "Hard.md")
+                assert os.stat(folder / "Hard.md").st_nlink == 2
+                zn.write_atomic(course, "Hard.md", "mine\n")
+                assert (folder / "Hard.md").read_text() == "mine\n" and os.stat(folder / "Hard.md").st_nlink == 1
+                assert tree_state(outside) == outside_before, tree_state(outside)
+
+                # A bad name is refused before a file access.
+                for name in ("../Escape.md", "a/b.md", "..", ""):
+                    with no_fs_access() as fs:
+                        try:
+                            zn.write_atomic(course, name, "x\n")
+                            raise RuntimeError(f"write_atomic() took {name!r}")
+                        except ValueError:
+                            pass
+                    assert fs.calls() == {}, (name, fs.calls())
+                assert not (bridge / "Escape.md").exists() and bridge_temps(v.vault) == []
+            finally:
+                os.close(course)
+        finally:
+            os.close(root)
+    assert sorted(os.listdir(outside)) == ["linked.md", "target.md"], os.listdir(outside)
+
+
+# MCT-003 AC97 — a folder that a program moves and replaces with a symbolic link after the open
+# does not send a write or a mkdir out of the bridge folder
+def test_bridge_dir_swap_race():
+    from sources import zennotes as zn
+
+    outside = Path(tempfile.mkdtemp(prefix="outside-", dir=TEST_HOME))
+    (outside / "Note.md").write_bytes(b"outside note\n")
+    before = tree_state(outside)
+    assert zn._before_write is None, "the test hook is set at the start"
+    with vault_env() as v:
+        bridge = v.vault / "MACTrack"
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        try:
+            course = zn.open_dir(root, "Course", make=True)
+            calls = []
+
+            def swap(dir_fd, name):
+                calls.append((dir_fd, name))
+                os.rename(bridge / "Course", bridge / "Course-moved")
+                (bridge / "Course").symlink_to(outside, target_is_directory=True)
+            zn._before_write = swap
+            try:
+                zn.write_atomic(course, "Note.md", "bridge note\n")
+            finally:
+                zn._before_write = None
+                os.close(course)
+            assert calls == [(course, "Note.md")], calls
+            assert (bridge / "Course").is_symlink()
+            assert (bridge / "Course-moved" / "Note.md").read_text() == "bridge note\n"
+            assert tree_state(outside) == before, tree_state(outside)
+            # A later open of the swapped name is refused.
+            try:
+                os.close(zn.open_dir(root, "Course", make=True))
+                raise RuntimeError("open_dir() opened the link")
+            except OSError:
+                pass
+
+            # The bridge folder itself moves and becomes a link after open_root(): a new course
+            # folder and its note are made in the moved folder.
+            os.rename(bridge, v.vault / "MACTrack-moved")
+            bridge.symlink_to(outside, target_is_directory=True)
+            course = zn.open_dir(root, "New", make=True)
+            try:
+                zn.write_atomic(course, "Other.md", "other\n")
+            finally:
+                os.close(course)
+            assert (v.vault / "MACTrack-moved" / "New" / "Other.md").read_text() == "other\n"
+        finally:
+            os.close(root)
+        try:
+            os.close(zn.open_root(str(v.vault), ("MACTrack",)))
+            raise RuntimeError("open_root() opened the link")
+        except OSError:
+            pass
+    assert tree_state(outside) == before, tree_state(outside)
+
+
+# MCT-003 AC61 name part — a file that the bridge did not make and a note of another item take a
+# name, so the new note gets ` (2)`, then ` (3)`; a name of the same item can be used again
+def test_bridge_free_name():
+    from sources import zennotes as zn
+
+    with vault_env() as v:
+        root = zn.open_root(str(v.vault), ("MACTrack",))
+        folder = v.vault / "MACTrack"
+        try:
+            assert zn.free_name(root, "Lab 1", set()) == "Lab 1.md"
+            (folder / "Lab 1.md").write_bytes(b"user file\n")
+            assert zn.free_name(root, "Lab 1", set()) == "Lab 1 (2).md"
+            (folder / "Lab 1 (2).md").write_bytes(b"---\nmactrack_id: 8\n---\n")
+            assert zn.free_name(root, "Lab 1", set()) == "Lab 1 (3).md"
+            assert zn.free_name(root, "Lab 1", {"Lab 1 (2).md"}) == "Lab 1 (2).md"
+            assert zn.free_name(root, "Lab 1", {"Lab 1.md"}) == "Lab 1.md"
+            # A symbolic link (also to an absent file) and a folder take a name too.
+            (folder / "Lab 1 (3).md").symlink_to(folder / "absent.md")
+            (folder / "Lab 1 (4).md").mkdir()
+            name = zn.free_name(root, "Lab 1", ())
+            assert name == "Lab 1 (5).md", name
+            before = tree_state(folder)
+            zn.write_atomic(root, name, "new note\n")
+            after = tree_state(folder)
+            assert after.pop(name) is not None and after == before, after
+            # Another name is free, and a name differs from a longer name with the same start.
+            assert zn.free_name(root, "Lab 10", ()) == "Lab 10.md"
+            # Above MAX_COPIES, free_name() gives FileExistsError.
+            for n in ("x.md", "x (2).md", "x (3).md"):
+                (folder / n).write_text("taken\n")
+            real, zn.MAX_COPIES = zn.MAX_COPIES, 3
+            try:
+                zn.free_name(root, "x", ())
+                raise RuntimeError("free_name() gave a taken name")
+            except FileExistsError:
+                pass
+            finally:
+                zn.MAX_COPIES = real
+            assert zn.free_name(root, "x", ()) == "x (4).md"
+        finally:
+            os.close(root)
+
+
 
 if __name__ == "__main__":
     failed = 0
