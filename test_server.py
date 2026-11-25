@@ -2978,6 +2978,59 @@ def test_fixture_values_fake():
         assert cookie_store(Path(d) / "Cookies", [{"host": "app.crowdmark.com", "value": "fake-ok"}]).exists()
 
 
+# Names whose values are secrets: the Microsoft, SAML and LTI tokens and the site session cookies.
+SECRET_NAMES = ("ESTSAUTH", "ESTSAUTHPERSISTENT", "ESTSAUTHLIGHT", "SAMLResponse", "id_token", "d2lSessionVal",
+                "d2lSecureSessionVal", "SimpleSAMLAuthToken", "SimpleSAMLSessionID", "PHPSESSID", "cm_session_id")
+SECRET_PAIR = re.compile(r"\b(%s)=([^\s;&\"',)]*)" % "|".join(SECRET_NAMES))
+OAUTH_CODE = re.compile(r"[?&]code=([^\s;&\"',)#]*)")
+OPAQUE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}|[A-Za-z0-9+=]{40,}")
+
+
+def secret_problems(src, skip=()):
+    """Give each secret-like value in the Python source src that does not start with "fake-" (risk R13).
+    The top-level definitions named in skip are not examined."""
+    import ast
+
+    ok = lambda v: v == "" or v.startswith("fake-")  # an empty value is an f-string part or a cleared cookie
+    found = []
+    top = [n for n in ast.parse(src).body
+           if getattr(n, "name", None) not in skip
+           and not (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in skip for t in n.targets))]
+    for node in (n for t in top for n in ast.walk(t)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            s = node.value
+            found += [f"{n}={v}" for n, v in SECRET_PAIR.findall(s) if not ok(v)]
+            if "doc-full-page-get" not in s:  # a Simple Syllabus doc code is not a secret
+                found += [f"code={v}" for v in OAUTH_CODE.findall(s) if not ok(v)]
+            found += [m for m in OPAQUE.findall(s) if not m.startswith("fake-")]
+        if isinstance(node, (ast.Tuple, ast.List, ast.Call)):
+            items = node.args if isinstance(node, ast.Call) else node.elts
+            for a, b in zip(items, items[1:]):
+                if (isinstance(a, ast.Constant) and a.value in SECRET_NAMES and isinstance(b, ast.Constant)
+                        and isinstance(b.value, str) and not ok(b.value)
+                        and b.value not in SECRET_NAMES and not b.value.startswith("/")):  # a name list, a path
+                    found.append(f"{a.value}, {b.value}")
+    return found
+
+
+# Risk R13 — this public test file holds no real-looking secret: each token, cookie and OAuth code value
+# starts with "fake-"
+def test_no_real_secrets_in_tests():
+    here = Path(__file__).read_text()
+    skip = ("SECRET_NAMES", "test_no_real_secrets_in_tests")  # the name list and the bad examples below
+    assert secret_problems(here, skip) == [], secret_problems(here, skip)
+    for bad in ('h = "ESTSAUTHPERSISTENT=0.AQ8Ai9n2"',
+                'u = "https://www.childsmath.ca/x?code=1.AXYZ&state=fake-s"',
+                'c = ("SAMLResponse", "PHNhbWxwOlJlc3BvbnNl")',
+                'Cookie("avenue.mcmaster.ca", "d2lSessionVal", "a1b2c3", "/", True, None, 1.0)',
+                'j = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9"',
+                'b = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZn"'):
+        assert secret_problems(bad), bad
+    for good in ('h = "ESTSAUTH=fake-ests"', 'u = f"{SS}/api2/doc-full-page-get?code=ab12cd"',
+                 'c = ("SAMLResponse", "fake-saml")', 's = "x=; Max-Age=0"', 'p = "/d2l/le/content/111/DirectFileTopicDownload"'):
+        assert not secret_problems(good), (good, secret_problems(good))
+
+
 # AC12 + AC13 — the repr and the str of a Cookie do not contain its value, so a log of a Cookie shows no secret
 def test_cookie_repr_no_value():
     from sources.session import Cookie
