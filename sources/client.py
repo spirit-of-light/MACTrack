@@ -276,10 +276,12 @@ class Client:
         self._receive(url, reply.headers)
         return reply
 
-    def request(self, method, url, data=None, headers=None, follow=True):
+    def request(self, method, url, data=None, headers=None, follow=True, resend_hosts=None):
         """Send one request and give the Response. data is bytes, or a dict or a list of (name, value)
         pairs for a form body. With follow, the client follows the redirects, one hop at a time, and
-        checks the URL of each hop before it sends the request (AC22). This does not test the status."""
+        checks the URL of each hop before it sends the request (AC22). With resend_hosts, a 307 or 308
+        sends the body again only to one of these hosts; to another host it raises Refused and sends
+        nothing. This does not test the status."""
         extra = dict(headers or {})
         body = data
         if data is not None and not isinstance(data, bytes):
@@ -295,6 +297,8 @@ class Client:
             if reply.status == 303 or (reply.status in (301, 302) and method == "POST"):
                 method, body = "GET", None  # as a browser does
                 extra = {k: v for k, v in extra.items() if k.lower() != "content-type"}
+            elif body is not None and resend_hosts is not None and urlsplit(url).hostname not in resend_hosts:
+                raise Refused(f"{reply.status} from {safe_url(start)} sends the body to {safe_url(url)}, refused")
         raise FetchError(f"more than {self.max_redirects} redirects from {safe_url(start)}")
 
     def get(self, url):

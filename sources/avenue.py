@@ -116,7 +116,7 @@ def syllabus_categories(client, topic_url):
         if not lti_origin_allowed(action):  # AC27: the form is not sent
             raise LtiError(f"LTI form posts to {origin(action)}, refused")
         # LTI launch forms are always POST. A GET form would need the fields in the URL.
-        r = client.request("POST", action, data=form["fields"])
+        r = client.request("POST", action, data=form["fields"], resend_hosts=LTI_HOSTS)  # a 307 or 308: AC27 again
         # Not the login test of client.get(): the chain goes through the Simple Syllabus /ui/lti-login.
         if D2L_LOGIN.search(urlsplit(r.url).path):
             raise LoginNeeded(action)

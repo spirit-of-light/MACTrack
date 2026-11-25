@@ -4284,6 +4284,28 @@ def test_fetch_avenue_lti_bad_origin():
         assert out["syllabus_login"] is False and out["items"] == av_items(), out
 
 
+# AC27 (review finding) — a 307 or 308 after an LTI form post sends the form again only to Avenue or
+# Simple Syllabus; to another allowlisted host it sends nothing, and no outline is stored
+def test_fetch_avenue_lti_resend_host():
+    for status in (307, 308):
+        for target, sent in (("https://login.microsoftonline.com/fake", False), ("https://app.crowdmark.com/fake", False),
+                             (SS + "/ui/lti-launch-2", True)):
+            web = lti_web(ss={("POST", "/ui/lti-launch"): web_reply(status, location=target),
+                              ("POST", "/ui/lti-launch-2"): web_reply(
+                                  302, location="/en-US/sso-redirect?doc_url=%2Fdoc%2Fab12cd")})
+            out, calls, text = av_fetch(web)
+            posts = [r.url for r in web.requests if r.method == "POST"]
+            assert (target in posts) is sent, (status, target, posts)
+            assert not any(u.startswith(("https://login.microsoftonline.com", "https://app.crowdmark.com"))
+                           for u in web.urls()), (status, target, web.urls())
+            if sent:
+                assert calls.categories == [(AV_C1, SS_DOC_CATEGORIES)], (status, calls.categories)
+            else:
+                assert calls.categories == [], (status, target, calls.categories)
+                assert "fake-" not in text and "?" not in text, text
+            assert out["items"] == av_items(), out
+
+
 # AC25 — a direct Simple Syllabus /doc/<code> link goes to the deferred list; doc_categories() reads it
 def test_fetch_avenue_direct_doc():
     from sources import avenue
