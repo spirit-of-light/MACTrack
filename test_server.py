@@ -6696,6 +6696,361 @@ def test_fm_end_fence():
     assert fm.split("---\ntitle: a\n---\n\nbody") == (["title: a"], "\nbody", True)
 
 
+
+# ---- Plan MCT-003 Step 3: the frontmatter writer: clean values, quotes and line edits ----------
+# zn_fields() is a small copy of the zn reader rules (Frontmatter, ParseFrontmatterFields and Unquote
+# in internal/vault/parse.go of the target branch). It is test code only and shares no code with
+# sources/frontmatter.py, so a fault in the bridge reader does not hide a fault in the writer.
+
+# The spaces of Go unicode.IsSpace (strings.TrimSpace).
+ZN_SPACES = "\t\n\v\f\r \x85\xa0          " \
+            "      　"
+# Go `\s` is [\t\n\f\r ] and Go `\w` is [0-9A-Za-z_].
+ZN_FRONTMATTER = re.compile(r"\A---\r?\n(?:---(?:\r?\n|\Z)|(.*?)\r?\n---\r?\n?)", re.DOTALL)
+ZN_LIST_ITEM = re.compile(r"[\t\n\f\r ]*-[\t\n\f\r ]+(.*)")
+ZN_KV = re.compile(r"([A-Za-z0-9_][0-9A-Za-z_-]*)[\t\n\f\r ]*:[\t\n\f\r ]*(.*)")
+
+
+def zn_unquote(v):
+    t = v.strip(ZN_SPACES)
+    if len(t) >= 2 and t[0] in "\"'" and t[0] == t[-1]:
+        return t[1:-1]
+    return t
+
+
+def zn_fields(text):
+    """The fields that zn reads from a note text, or None when zn finds no frontmatter."""
+    m = ZN_FRONTMATTER.match(text)
+    if m is None:
+        return None
+    data, list_key = {}, ""
+    for raw in (m.group(1) or "").split("\n"):
+        raw = raw.rstrip("\r")
+        trimmed = raw.strip(ZN_SPACES)
+        if trimmed == "" or trimmed.startswith("#"):
+            continue
+        item = ZN_LIST_ITEM.fullmatch(raw)
+        if list_key and raw[:1] in ("\t", "\n", "\f", "\r", " ") and raw and item:
+            data[list_key].append(zn_unquote(item.group(1)))
+            continue
+        kv = ZN_KV.fullmatch(raw)
+        if kv is None:
+            list_key = ""
+            continue
+        key, rest = kv.group(1).lower(), kv.group(2).strip(ZN_SPACES)
+        if rest == "":
+            list_key = key
+            data[key] = []
+            continue
+        list_key = ""
+        if rest.startswith("[") and rest.endswith("]"):
+            data[key] = [v for v in (zn_unquote(s) for s in rest[1:-1].split(",")) if v != ""]
+        else:
+            data[key] = [zn_unquote(rest)]
+    return data
+
+
+def zn_wikilinks(text):
+    """The wikilink targets that zn wikilinkRe finds in the full note text."""
+    return re.findall(r"!?\[\[([^\]|]+?)(?:\\?\|[^\]]+)?\]\]", text)
+
+
+def control_chars(text):
+    return [c for c in text if ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f]
+
+
+# MCT-003 AC82, AC83 write part — clean() removes the control characters and makes no line
+def test_fm_clean_control():
+    from sources import frontmatter as fm
+
+    for cp in list(range(0x20)) + [0x7f] + list(range(0x80, 0xa0)):
+        c = chr(cp)
+        want = "a b" if c in "\n\r\t" else "ab"
+        assert fm.clean("a" + c + "b") == want, hex(cp)
+    # A CRLF line end is one space. Two line ends are two spaces.
+    assert fm.clean("a\r\nb") == "a b"
+    assert fm.clean("a\n\rb") == "a  b"
+    assert fm.clean("a\r\n\r\nb\tc") == "a  b c"
+    # \v, \f and U+0085 go. U+2028 and U+2029 stay in their line.
+    assert fm.clean("a\vb\fc\x85d") == "abcd"
+    assert fm.clean("a b c") == "a b c"
+    assert fm.clean("plain é ü 中") == "plain é ü 中"
+    # Each control character goes from the written note too, and the value stays on one line.
+    every = "".join(chr(cp) for cp in list(range(0x20)) + [0x7f] + list(range(0x80, 0xa0)))
+    for title in (every, "x" + every + "y", "a b c" + every):
+        note = fm.update("---\ntitle: old\n---\nbody\n", set={"title": title})
+        lines, body, fenced = fm.split(note)
+        assert fenced and body == "body\n" and len(lines) == 1, repr(note)
+        assert control_chars(lines[0]) == [], repr(lines[0])
+        assert fm.read(note)[0]["title"] == [fm.clean(title)], repr(note)
+        assert zn_fields(note)["title"] == [fm.clean(title)], repr(note)
+    assert fm.read(fm.update("", set={"title": "a b"}))[0] == {"title": ["a b"]}
+
+
+# MCT-003 AC84, AC85 — the quote rule, the three quote forms and no escape
+def test_fm_quote_rule():
+    from sources import frontmatter as fm
+
+    def quoted(out):
+        return len(out) >= 2 and out[0] in "'\"" and out[0] == out[-1]
+
+    def check(value, out):
+        note = fm.update("", set={"x": value})
+        want = fm.clean(value) if isinstance(value, str) else out
+        assert fm.read(note)[0] == {"x": [want]}, (value, note)
+        assert zn_fields(note) == {"x": [want]}, (value, note)
+
+    # The start characters, the end characters and the texts of AC84 give quotes.
+    must = [c + "x" for c in " -?:,[]{}#&*!|>'\"%@`"]
+    must += ["x" + c for c in " :[]{}'\""]
+    must += ["a: b", "a#b", "a ]]b", "", "true", "True", "FALSE", "null", "NULL", "~", "123", "1.5",
+             "-1", "+2", "1e3", "0x1F", "0o7", "0b11", "1_000", ".inf", "-.Inf", ".NaN", "1:30", "nan",
+             " lead", "trail　", " x"]
+    for value in must:
+        out = fm.scalar(value)
+        assert quoted(out), (value, out)
+        # No escape: the text in the quotes is the value, character for character.
+        assert out[1:-1] == value, (value, out)
+        check(value, out)
+    # Else the value is plain.
+    plain = ["Lab 3 report", "a:b", "a,b", "x-y", "it's", "a\\b", "50%", "C++", "2026-12-03",
+             "2026-12-03T09:00", "a [b] c", "a b", "é", "x!", "1.2.3", "yes", "a'b\"c"]
+    for value in plain:
+        out = fm.scalar(value)
+        assert out == value, (value, out)
+        check(value, out)
+    # The three quote forms of AC85.
+    assert fm.scalar("-x") == "'-x'"
+    assert fm.scalar('"x"') == "'\"x\"'"
+    assert fm.scalar("a\\b ") == "'a\\b '"
+    assert fm.scalar("'x'") == "\"'x'\""
+    assert fm.scalar("it's ") == "\"it's \""
+    assert fm.scalar("it's \"x\"#") == "'it's \"x\"#'"
+    assert fm.scalar("'a\\b'") == "''a\\b''"
+    for value in ("'x'", "it's ", "'", "\"", "\\'", "'\"", "it's \"x\"#", "a\\b's: c"):
+        out = fm.scalar(value)
+        assert "\\\\" not in out.replace(value, ""), (value, out)
+        check(value, out)
+    # Numbers and bools that the bridge writes stay plain. Other types are refused.
+    assert (fm.scalar(12), fm.scalar(-3), fm.scalar(1.5), fm.scalar(True), fm.scalar(False)) == \
+        ("12", "-3", "1.5", "true", "false")
+    check(12, "12")
+    for bad, error in ((None, TypeError), (b"x", TypeError), (float("nan"), ValueError), (float("inf"), ValueError)):
+        try:
+            fm.scalar(bad)
+        except error:
+            pass
+        else:
+            raise AssertionError(f"not refused: {bad!r}")
+    # A list is a flow list of plain items. An item that a flow list cannot keep is refused.
+    note = fm.update("", set={"tags": ["task", "work"]})
+    assert note == "---\ntags: [task, work]\n---\n", note
+    assert fm.read(note)[0] == zn_fields(note) == {"tags": ["task", "work"]}
+    assert fm.update("", set={"tags": []}) == "---\ntags: []\n---\n"
+    # An item goes through clean() as a scalar does.
+    assert fm.update("", set={"tags": ["a\nb"]}) == "---\ntags: [a b]\n---\n"
+    for items in (["a,b"], [""], ["#task"], ["\x1b"], ["[x]"]):
+        try:
+            fm.update("", set={"tags": items})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"not refused: {items!r}")
+
+
+# MCT-003 AC86 — each `[[` becomes `[ [`, so zn finds no wikilink in a value
+def test_fm_no_wikilink():
+    from sources import frontmatter as fm
+
+    assert fm.clean("[[a]]") == "[ [a]]"
+    assert fm.clean("[[[b") == "[ [ [b"
+    assert fm.clean("[[[[") == "[ [ [ ["
+    assert fm.clean("x[\n[y") == "x[ [y"
+    assert fm.clean("a [ [b") == "a [ [b"
+    assert fm.scalar("[[Note]]") == "'[ [Note]]'"
+    assert fm.scalar("see [[Note|x]] here") == "'see [ [Note|x]] here'"
+    assert fm.scalar("see [[Note|x] here") == "see [ [Note|x] here"
+    for title in ("[[a]]", "[[[b", "x [[Note]] y", "[[a|b]]", "![[img.png]]", "[\n[a]]", "[[\x1b[a]]"):
+        note = fm.update("---\ntitle: old\n---\nbody\n", set={"title": title})
+        assert "[[" not in note and zn_wikilinks(note) == [], (title, note)
+        assert fm.read(note)[0]["title"] == zn_fields(note)["title"] == [fm.clean(title)], note
+    # A wikilink in the body stays: the writer changes only frontmatter lines.
+    note = fm.update("---\ntitle: a\n---\nsee [[Note]]\n", set={"title": "[[b]]"})
+    assert zn_wikilinks(note) == ["Note"], note
+
+
+# MCT-003 AC18, AC87 items 1 and 2 — each title of the AC87 list through clean() and update()
+def test_fm_title_round_trip():
+    from sources import frontmatter as fm
+
+    titles = [
+        ("line\nbreak", "line break"), ("crlf\r\nbreak", "crlf break"), ("---", "---"),
+        ("a\n---\nb", "a --- b"), ("---\ntitle: x\n---", "--- title: x ---"),
+        ("a: b", "a: b"), ("a # b", "a # b"), ("#x", "#x"), ('"', '"'), ("\\", "\\"), ("'", "'"),
+        (" lead", " lead"), ("trail ", "trail "), ("[a]", "[a]"), ("{a}", "{a}"), ("- x", "- x"),
+        ("&x", "&x"), ("*x", "*x"), ("!x", "!x"), ("|x", "|x"), (">x", ">x"), ("%x", "%x"),
+        ("@x", "@x"), ('"x"', '"x"'), ("'x'", "'x'"), ('it\'s "x"', 'it\'s "x"'),
+        ("a\\b's", "a\\b's"), ("[[Note]]", "[ [Note]]"), ("esc\x1b[31mred", "esc[31mred"),
+        ("nel\x85x", "nelx"), ("ls x", "ls x"), ("true", "true"), ("123", "123"), ("", ""),
+        ("Lab 3: Report #2 [draft]", "Lab 3: Report #2 [draft]"),
+    ]
+    bases = ["---\nmactrack_id: 7\ntitle: old\ncustom: keep\n---\nbody\n",
+             "---\r\nmactrack_id: 7\r\ntitle: old\r\ncustom: keep\r\n---\r\nbody\r\n",
+             "body only\n"]
+    for title, want in titles:
+        assert fm.clean(title) == want, (title, fm.clean(title))
+        for base in bases:
+            note = fm.update(base, set={"title": title})
+            fields, fenced = fm.read(note)
+            zn = zn_fields(note)
+            assert fenced and fields["title"] == [want], (title, note)
+            assert zn is not None and zn["title"] == [want], (title, note, zn)
+            # The frontmatter has no other new key and no other new line.
+            before = fm.read(base)[0]
+            assert fields == zn == dict(before, title=[want]), (title, note)
+            lines = fm.split(note)[0]
+            assert len(lines) == max(len(fm.split(base)[0] or []), 1), (title, lines)
+            # The body stays, and the next write of the same title gives the same text.
+            assert note.endswith(fm.split(base)[1]), (title, note)
+            assert fm.update(note, set={"title": title}) == note, (title, note)
+
+
+# MCT-003 AC19 — a change, an addition and a removal keep the other lines and the body byte for byte
+def test_fm_update_keeps_bytes():
+    from sources import frontmatter as fm
+
+    before = [
+        "---",
+        "mactrack_id: 7",
+        "# a user comment: keep",
+        "title: Old",
+        "custom:   'odd'   ",
+        "tags:",
+        "  - task",
+        "  # a comment in the list",
+        "  - x",
+        "status: open",
+        "weight: 5",
+        "Mixed_Key: [a,b ,  c]",
+        "",
+        "---",
+        "body line",
+        "",
+        "  indented: body",
+        "---",
+        "end [[link]]",
+    ]
+    after = [
+        "---",
+        "mactrack_id: 7",
+        "# a user comment: keep",
+        "title: Old",
+        "custom:   'odd'   ",
+        "tags: [task]",
+        "  # a comment in the list",
+        "status: done",
+        "Mixed_Key: [a,b ,  c]",
+        "",
+        "due: 2026-12-03T09:00",
+        "---",
+        "body line",
+        "",
+        "  indented: body",
+        "---",
+        "end [[link]]",
+    ]
+    for end in ("\n", "\r\n"):
+        text = end.join(before)
+        out = fm.update(text, set={"status": "done", "due": "2026-12-03T09:00", "tags": ["task"]},
+                        remove=["weight", "absent"])
+        assert out == end.join(after), (repr(end), out)
+        # A removal of a key with list items removes the items. The comment stays.
+        out = fm.update(text, remove=["tags"])
+        assert out == end.join(before[:5] + [before[7]] + before[9:]), (repr(end), out)
+        # No change gives the same text.
+        assert fm.update(text) == text and fm.update(text, remove=["absent"]) == text
+    # A note with no frontmatter gets one at the top, with the line end of its first line.
+    assert fm.update("body\r\nx\n", set={"title": "a"}) == "---\r\ntitle: a\r\n---\r\nbody\r\nx\n"
+    assert fm.update("body\n", set={"title": "a", "kind": "lab"}) == "---\ntitle: a\nkind: lab\n---\nbody\n"
+    assert fm.update("", set={"title": "a"}) == "---\ntitle: a\n---\n"
+    assert fm.update("---", set={"k": "v"}) == "---\nk: v\n---\n---"
+    assert fm.update("body\n", remove=["title"]) == "body\n"
+    # An empty frontmatter, and the removal of the last key.
+    assert fm.update("---\n---\nbody", set={"k": "v"}) == "---\nk: v\n---\nbody"
+    assert fm.update("---\r\n---\r\nbody", set={"k": "v"}) == "---\r\nk: v\r\n---\r\nbody"
+    assert fm.update("---\nk: v\n---\nbody", remove=["k"]) == "---\n---\nbody"
+    assert fm.update("---\r\nk: v\r\n---", remove=["k"]) == "---\r\n---"
+    # The end fence can be the last line with no line end, and the body can have `---` lines.
+    assert fm.update("---\nk: v\n---", set={"k": "w"}) == "---\nk: w\n---"
+    assert fm.update("---\nk: v\n----\n---\n", set={"j": "1"}) == "---\nk: v\nj: '1'\n----\n---\n"
+    # A frontmatter that the reader cannot read, or with no end fence, is refused. The error has
+    # no value of the note.
+    for text in ("---\nparent:\n  child: fake-value\n---\nbody\n", "---\ntitle: fake-value\n",
+                 "---\r\ntitle: fake-value"):
+        try:
+            fm.update(text, set={"title": "a"})
+        except fm.FrontmatterError as e:
+            assert "fake-value" not in str(e), str(e)
+        else:
+            raise AssertionError(f"not refused: {text!r}")
+    # A key that is not a lower-case zn key is refused.
+    for key in ("Title", "a b", "", "-x", "x:"):
+        try:
+            fm.update("", set={key: "v"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"key not refused: {key!r}")
+
+
+# MCT-003 AC116 — for a key on two lines, only the last line changes, with its key text
+def test_fm_update_duplicate_key():
+    from sources import frontmatter as fm
+
+    for end in ("\n", "\r\n"):
+        cases = [
+            (["Due: 2026-01-01", "title: a", "due: 2026-01-02"],
+             ["Due: 2026-01-01", "title: a", "due: 2026-02-02"]),
+            (["due: 2026-01-01", "title: a", "Due: 2026-01-02"],
+             ["due: 2026-01-01", "title: a", "Due: 2026-02-02"]),
+            (["DUE : 2026-01-01", "x: 1", "Due  :2026-01-02", "y: 2"],
+             ["DUE : 2026-01-01", "x: 1", "Due  : 2026-02-02", "y: 2"]),
+            (["due: 2026-01-01", "Due:", "  - 2026-01-02", "  # c", "  - x", "z: 3"],
+             ["due: 2026-01-01", "Due: 2026-02-02", "  # c", "z: 3"]),
+        ]
+        for before, after in cases:
+            text = end.join(["---"] + before + ["---", "body", ""])
+            out = fm.update(text, set={"due": "2026-02-02"})
+            assert out == end.join(["---"] + after + ["---", "body", ""]), (before, out)
+            assert fm.read(out)[0]["due"] == zn_fields(out)["due"] == ["2026-02-02"], out
+            # A removal removes each line of the key.
+            out = fm.update(text, remove=["due"])
+            assert "due" not in fm.read(out)[0] and "due" not in zn_fields(out), out
+            assert [ln for ln in fm.split(out)[0] if ln.rstrip("\r").lower().startswith("due")] == [], out
+        # The last line already has the value: no line changes.
+        text = end.join(["---", "due: 2026-01-01", "Due: 2026-02-02", "---", ""])
+        assert fm.update(text, set={"due": "2026-02-02"}) == text
+
+
+# MCT-003 AC51 file part — the same values give the same text
+def test_fm_update_same_value():
+    from sources import frontmatter as fm
+
+    values = {"mactrack_id": "7", "title": "it's \"x\"", "status": "done", "due": "2026-12-03T09:00",
+              "weight": 5, "tags": ["task"], "course": "MATH 1ZA3", "empty": ""}
+    for base in ("", "body\n", "---\r\ncustom: keep\r\n---\r\nbody\r\n"):
+        note = fm.update(base, set=values)
+        assert fm.update(note, set=values) == note, note
+        assert fm.update(fm.update(note, set=values), set=values) == note
+    # A value that the user wrote in another form, but that reads as the same value, keeps its line.
+    text = ("---\nstatus: \"done\"\ntitle:   'a b'  \ntags:\n  - task\nweight: '5'\n"
+            "due: \"2026-12-03\"\n---\nbody\n")
+    assert fm.update(text, set={"status": "done", "title": "a b", "tags": ["task"], "weight": 5,
+                                "due": "2026-12-03"}) == text
+    # A different value changes only its line.
+    assert fm.update(text, set={"status": "open"}) == text.replace('status: "done"', "status: open")
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
