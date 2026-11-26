@@ -1626,9 +1626,14 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
     folder_of = _course_folders(found.folders, skipped, course_key)
 
     # The identity of each note (plan decision 5).
-    item_paths, course_paths = {}, {}
+    # After the run recorded the delete of a note (_note_deleted()), a note at its path matches the
+    # item only through its `mactrack_id`. Thus a new note of the user at that path is a new note
+    # (AC35), and the deleted note is not made again (spec F5).
+    item_paths, course_paths, deleted = {}, {}, set()
     for mid, rec in records.items():
-        if isinstance(rec, dict) and isinstance(rec.get("path"), str):
+        if isinstance(rec, dict) and rec.get("deleted"):
+            deleted.add(mid)
+        elif isinstance(rec, dict) and isinstance(rec.get("path"), str):
             item_paths.setdefault(rec["path"], mid)
     for code, path in snap["courses"].items():
         if isinstance(path, str):
@@ -1637,6 +1642,7 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
     adopted_paths = {path: str(i) for path, i in snap["adopted"].items()
                      if isinstance(i, int) and not isinstance(i, bool)}
     adopted_ids = {int(i) for i in adopted_paths.values()}
+    adopted_paths = {path: mid for path, mid in adopted_paths.items() if mid not in deleted}
     item_notes, course_notes, user_notes = [], [], []
     for n in notes:
         rel = _rel(n["path"])
@@ -1867,7 +1873,7 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
             pass  # the run wrote the one log line of the skip (AC105)
         elif it["id"] in hidden:
             log.warning("zennotes: no new note for item %d, its note can be in a skipped entry", it["id"])
-        elif adopted_ids.intersection(it.get("ids") or [it["id"]]):
+        elif adopted_ids.intersection(it.get("ids") or [it["id"]]) or any(item_of(m) is it for m in deleted):
             _note_deleted(it, records, item_of)
         else:
             _new_note(dirs, it, records, item_of, marker, result, folder_of)

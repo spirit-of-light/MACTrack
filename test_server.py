@@ -11746,6 +11746,40 @@ def test_bridge_pending_type_change():
             assert cb.overrides == [], cb.overrides
 
 
+# MCT-003 review fix 2 (AC35, AC123, AC124) — after the run recorded the delete of an adopted note, a
+# new marked note at the same path with no `mactrack_id` is a new note of the user: it gives a new
+# manual item, and the old item does not get it; the old note is not made again
+def test_bridge_new_note_at_deleted_path():
+    with bridge_env() as b:
+        folder = b.bridge / "MATH 1ZA3"
+        note = user_note(folder / "Mine.md", "---\ntags: [task]\ntitle: fake-mine\n---\n")
+        with capture_log():
+            assert b.run().error is False
+        rows = manual_rows(b)
+        old = next(iter(rows))
+        note.unlink()
+        with capture_log():
+            assert b.run().error is False
+        assert b.snap()["items"][str(old)]["deleted"] is True
+        user_note(folder / "Mine.md", "---\ntags: [task]\ntitle: fake-other\n---\n")
+        with capture_log() as log:
+            assert b.run().error is False
+        now = manual_rows(b)
+        new = [i for i in now if i != old]
+        assert len(now) == 2 and now[old] == rows[old] and [now[i] for i in new] == [("MATH 1ZA3", "fake-other")], now
+        assert len(log_lines(log, NEW_ITEM_LINE)) == 1, log.text()
+        fields = note_fields(folder / "Mine.md")
+        assert fields["mactrack_id"] == [str(new[0])] and fields["title"] == ["fake-other"], fields
+        assert view_item(b, old)["title"] == "fake-mine"
+        assert b.snap()["items"][str(old)]["deleted"] is True
+        # Later runs make no other item, and do not make the note of the old item again.
+        for _ in range(2):
+            with record_callbacks() as cb, capture_log():
+                assert b.run().written == []
+            assert cb.created == [] and cb.overrides == []
+        assert md_files(folder) == ["MATH 1ZA3.md", "Mine.md"], md_files(folder)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
