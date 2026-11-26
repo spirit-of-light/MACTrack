@@ -7207,8 +7207,9 @@ def test_zn_marker_setting():
         assert zn.zn_marker() == "tag"
 
 
-# MCT-003 AC62, AC15 name part — a file name keeps letters, digits, spaces and -_.,()&'; each other
-# character becomes `-`; no dot at the start; 100 characters; an empty name is item-<id>
+# MCT-003 AC62 (F7), AC15 name part — a file name keeps letters, digits, spaces and -_.,()&'; `#` goes
+# away; each other character becomes `-`; two or more spaces become one; no dot at the start; 100
+# characters; an empty name is item-<id>
 def test_bridge_file_names():
     from sources import zennotes as zn
 
@@ -7217,7 +7218,11 @@ def test_bridge_file_names():
         "a\\b": "a-b",
         "../../etc/passwd": "-..-etc-passwd",
         "..\\..\\x": "-..-x",
-        "Lab #3": "Lab -3",
+        "Lab #3": "Lab 3",
+        "Assignment # 1": "Assignment 1",
+        "Test#2": "Test2",
+        "a  b   c": "a b c",
+        "Lab ## 4 #": "Lab 4",
         "...hidden": "hidden",
         ". .x": "x",
         "  Quiz 2  ": "Quiz 2",
@@ -7235,7 +7240,7 @@ def test_bridge_file_names():
     for title, expected in cases.items():
         name = zn.file_name(title, 7)
         assert name == expected, (title, name, expected)
-    for title in ("", None, "...", "  ", ". . .", " ."):
+    for title in ("", None, "...", "  ", ". . .", " .", "#", "# #", ".#"):
         assert zn.file_name(title, 42) == "item-42", (title, zn.file_name(title, 42))
     for title in list(cases) + ["..", ".", "/", "\\", "a/../../b", "../" * 40]:
         name = zn.file_name(title, 9)
@@ -7256,7 +7261,7 @@ def test_bridge_file_name_bytes():
              ("a" + "\U00020000" * 100, "a" + "\U00020000" * 49),
              ("ab" + "\u6f22" * 100, "ab" + "\u6f22" * 66),
              ("\u00e9" * 100, "\u00e9" * 100),            # 2 bytes each: 200 bytes, no cut
-             ("\u6f22" * 66 + "  x", "\u6f22" * 66))      # the spaces at the end after the cut go away
+             ("\u6f22" * 66 + " \u6f22", "\u6f22" * 66))  # the space at the end after the cut goes away
     for title, expected in cases:
         name = zn.file_name(title, 3)
         assert name == expected, (len(name), len(expected), len(name.encode()))

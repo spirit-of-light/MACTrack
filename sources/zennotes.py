@@ -179,15 +179,17 @@ def _strip_name(name):
 def file_name(title, item_id):
     """Give the file name of a note for a title, with no ` (N)` and no `.md` (AC15, AC62, AC102).
 
-    The name keeps the letters, the decimal digits, the space and the characters of NAME_KEEP.
-    Each other character becomes `-`, so the name has no `/`, no `\\` and no `#`. The name has no
+    The name keeps the letters, the decimal digits, the space and the characters of NAME_KEEP. A `#`
+    goes away, so `Lab #3` gives `Lab 3` (F7). Each other character becomes `-`, so the name has no
+    `/` and no `\\`. Two or more spaces in a row become one space. The name has no
     dot at the start, so it is never `.` or `..` and the file is not hidden. The name has a maximum
     of NAME_CHARS characters and of NAME_BYTES bytes in UTF-8, cut at a character boundary. An empty
     name becomes `item-<id>`. The text is in Unicode form NFC first, so a letter with a combining
     accent stays one letter."""
     text = unicodedata.normalize("NFC", title or "")
-    name = "".join(ch if ch.isalpha() or ch.isdecimal() or ch in NAME_KEEP else "-" for ch in text)
-    name = _strip_name(name)[:NAME_CHARS]
+    name = "".join(ch if ch.isalpha() or ch.isdecimal() or ch in NAME_KEEP else "-"
+                   for ch in text if ch != "#")
+    name = _strip_name(re.sub(" {2,}", " ", name))[:NAME_CHARS]
     # A cut in the middle of a character gives bytes that decode() with "ignore" removes.
     name = _strip_name(name.encode("utf-8")[:NAME_BYTES].decode("utf-8", "ignore"))
     return name or f"item-{item_id}"
