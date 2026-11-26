@@ -255,6 +255,11 @@ class ReadOnlyError(PermissionError):
     """write_atomic() does not replace a read-only file (spec F5)."""
 
 
+class NotRegularError(OSError):
+    """write_atomic() does not replace an entry that is not a regular file (a symbolic link, a FIFO,
+    a folder). Its errno is not EEXIST, so it is not a FileExistsError of os.link."""
+
+
 class ChangedError(OSError):
     """write_atomic() does not replace a file that changed after the run read it."""
 
@@ -269,7 +274,7 @@ def write_atomic(dir_fd, name, text, new=False, expect=None, mtimes=None):
     uses dir_fd for the two names, so the rename stays in the opened folder (AC97). A rename puts a
     new file at the name: it does not write through a symbolic link, and it does not change the
     other links of a hard-linked file. A symbolic link or another entry that is not a regular file at
-    the name gives an OSError before the write. A regular file with no write permission for its
+    the name gives NotRegularError before the write. A regular file with no write permission for its
     owner gives ReadOnlyError before the write: a rename can replace a read-only file, but the user
     made the file read-only, so the bridge does not change it (spec F5). When mtimes is a list, it
     gets the st_mtime_ns of the written file (the rename and the link do not change it). The new file of an existing
@@ -290,7 +295,7 @@ editor of the user) saved the file after the read, and the rename does not remov
         # The new file keeps the permission bits of the old file, as zn writeFileAtomic() does.
         mode = stat.S_IMODE(st.st_mode) & 0o777
         if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EEXIST, "the name is not a regular file")
+            raise NotRegularError(errno.EINVAL, "the name is not a regular file")
         if not st.st_mode & stat.S_IWUSR:
             raise ReadOnlyError(errno.EACCES, "the file is read-only")
     data = text.encode("utf-8")
@@ -1409,6 +1414,9 @@ def _write(dirs, path, text, result, new=False, expect=None):
     except ChangedError:
         log.warning("zennotes: skipped note %s, it changed after the read; the next run reads it again", show(path))
         return False
+    except NotRegularError:
+        log.warning("zennotes: skipped note %s, not a regular file", show(path))
+        return False
     except FileExistsError:
         log.warning("zennotes: skipped new note %s, another program made a file at the name", show(path))
         return False
@@ -1416,11 +1424,8 @@ def _write(dirs, path, text, result, new=False, expect=None):
         log.warning("zennotes: skipped note %s, the file is read-only", show(path))
         return False
     except OSError as e:
-        if e.errno == errno.EEXIST:
-            log.warning("zennotes: skipped note %s, not a regular file", show(path))
-        else:
-            log.error("zennotes: note %s not written: %s", show(path), type(e).__name__)
-            result.error = True
+        log.error("zennotes: note %s not written: %s", show(path), type(e).__name__)
+        result.error = True
         return False
     result.written.append(_rel(path))
     if result.poll is not None:

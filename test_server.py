@@ -11982,6 +11982,36 @@ def test_poll_base_from_run():
         assert zn.poll_state(config) == {} and list(v.vault.iterdir()) == []
 
 
+# MCT-003 review fix 9 (AC16, AC63) — a symbolic link or a FIFO that a program puts at the name of a
+# note after the read is a skip with the log line "not a regular file", not the line of a new note
+# whose name another program took; the run has no error and writes nothing through the link
+def test_bridge_not_regular_at_write():
+    from sources import zennotes as zn
+
+    for kind in ("link", "fifo"):
+        with bridge_env() as b:
+            b.ingest("avenue", BR_TASKS[:1])
+            assert b.run().error is False
+            note = task_note(b, 1)
+            target = b.base / "target.md"
+            target.write_text("fake-target\n")
+
+            def swap(dir_fd, name):
+                if name == "Task 1.md":
+                    note.unlink()
+                    if kind == "link":
+                        os.symlink(target, note)
+                    else:
+                        os.mkfifo(note)
+            b.ingest("avenue", [dict(BR_TASKS[0], weight=5)])
+            with replace_attr(zn, "_before_write", swap), capture_log() as log:
+                result = b.run()
+            assert result.error is False and result.written == [], (kind, result.written)
+            assert log_lines(log, "'MATH 1ZA3/Task 1.md'") == [
+                "zennotes: skipped note 'MATH 1ZA3/Task 1.md', not a regular file"], (kind, log.text())
+            assert target.read_text() == "fake-target\n" and bridge_temps(b.bridge) == [], kind
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
