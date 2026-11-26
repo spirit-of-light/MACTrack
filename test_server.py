@@ -8417,26 +8417,27 @@ def test_snapshot_foreign_version():
     assert log.records == [], log.text()
 
 
-# MCT-003 AC88 — push_mt() keeps the current MACTrack value of a shared key and up to two earlier
-# values, the oldest first; the same value as the current value is not added again
+# MCT-003 AC88 (F6) — push_mt() keeps the current MACTrack value of a shared key and up to five
+# earlier values, the oldest first; the same value as the current value is not added again
 def test_snapshot_mt_history():
     from sources import zennotes as zn
 
     record = {}
-    for value in ("D1", "D2", "D3", "D4"):
+    for value in ("D1", "D2", "D3", "D4", "D5", "D6", "D7"):
         assert zn.push_mt(record, "due", value) is True, value
-    assert record["keys"]["due"]["mt"] == ["D2", "D3", "D4"], record
-    assert zn.push_mt(record, "due", "D4") is False
-    assert record["keys"]["due"]["mt"] == ["D2", "D3", "D4"], record
+    assert record["keys"]["due"]["mt"] == ["D2", "D3", "D4", "D5", "D6", "D7"], record
+    assert zn.push_mt(record, "due", "D7") is False
+    assert record["keys"]["due"]["mt"] == ["D2", "D3", "D4", "D5", "D6", "D7"], record
     # A value that is an earlier value becomes the current value, and the list has no copy of it.
     assert zn.push_mt(record, "due", "D3") is True
-    assert record["keys"]["due"]["mt"] == ["D2", "D4", "D3"], record
+    assert record["keys"]["due"]["mt"] == ["D2", "D4", "D5", "D6", "D7", "D3"], record
     # Each key has its own list. The other fields of the record stay.
     record["keys"]["due"]["note"] = "D3"
     record["title"] = "T"
     assert zn.push_mt(record, "done", False) is True and zn.push_mt(record, "done", True) is True
     assert record["keys"]["done"]["mt"] == [False, True], record
-    assert record["keys"]["due"] == {"mt": ["D2", "D4", "D3"], "note": "D3"} and record["title"] == "T", record
+    assert record["keys"]["due"] == {"mt": ["D2", "D4", "D5", "D6", "D7", "D3"], "note": "D3"} \
+        and record["title"] == "T", record
     # A bool and a number are different values, so 1 after True is a change.
     assert zn.push_mt(record, "weight", True) is True and zn.push_mt(record, "weight", 1) is True
     assert record["keys"]["weight"]["mt"] == [True, 1], record
@@ -10994,7 +10995,7 @@ def test_bridge_mt_history_run():
         for n, d in enumerate(BR_D[1:], 1):
             b.ingest("avenue", [dict(BR_TASKS[0], due=d, weight=2), dict(BR_EVENTS[0], due=d)])
             assert b.run().error is False
-            want = list(BR_DL[max(0, n - 2):n + 1])
+            want = list(BR_DL[max(0, n - 5):n + 1])
             rec = b.snap()["items"][str(rid)]["keys"]
             assert rec["due"]["mt"] == want and rec["due"]["note"] == BR_DL[n], (n, rec)
             assert rec["weight"]["mt"] == [2] and rec["status"]["mt"] == [False], rec

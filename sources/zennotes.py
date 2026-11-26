@@ -752,7 +752,7 @@ def info_block(body, info):
 SNAPSHOT_VERSION = 1  # the `version` of zennotes.json (AC106)
 SNAPSHOT_TEMP = ".zennotes.json."  # the prefix of a temporary file of save_snapshot()
 SNAPSHOT_PARTS = ("items", "courses", "adopted")  # the objects of the snapshot (plan decision 3)
-MT_KEEP = 3  # the current MACTrack value and two earlier values of a shared key (AC88)
+MT_KEEP = 6  # the current MACTrack value and five earlier values of a shared key (AC88, F6)
 
 
 def empty_snapshot():
@@ -838,7 +838,7 @@ def _same(a, b):
 def push_mt(record, key, value):
     """Add the MACTrack value of a shared key to the snapshot record of an item (AC88).
 
-    The list record["keys"][key]["mt"] has the current value last, and up to two earlier values
+    The list record["keys"][key]["mt"] has the current value last, and up to five earlier values
     before it, the oldest first. When value is the same as the current value, nothing changes. Else,
     an earlier copy of value goes out of the list, value goes at the end, and the oldest values go
     out above MT_KEEP values. A list that is not a list (from an old file) starts again. Give True
