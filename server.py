@@ -190,8 +190,10 @@ def rows(db, sql):
         c.close()
 
 
-def set_override(db, item_id, fields):
-    """AC10: record user edits as {field: {value, at}}. Returns False if the item does not exist."""
+def set_override(db, item_id, fields, origin=None):
+    """AC10: record user edits as {field: {value, at}}. Returns False if the item does not exist.
+    MCT-003 AC93: an origin that is not None goes into each entry as `origin` (the bridge gives
+    `zennotes`). An edit from the page or from POST /api/items/<id> has no origin key."""
     if not fields or not all(k in OVERRIDABLE for k in fields):
         raise ValueError(f"only {', '.join(OVERRIDABLE)} can be edited")
     check_fields(fields)
@@ -204,7 +206,8 @@ def set_override(db, item_id, fields):
             c.rollback()
             return False
         o = json.loads(row["overridden"] or "{}")
-        o.update({k: {"value": v, "at": at} for k, v in fields.items()})
+        mark = {} if origin is None else {"origin": origin}
+        o.update({k: {"value": v, "at": at, **mark} for k, v in fields.items()})
         c.execute("UPDATE items SET overridden = ? WHERE id = ?", (json.dumps(o), item_id))
         c.commit()
         return True
@@ -595,7 +598,8 @@ def run_bridge(db, accept=False):
     The caller holds sync.lock (AC47). With no MACTRACK_VAULT, do nothing, write no log line and
     give None (plan decision 18). A bad MACTRACK_VAULT or MACTRACK_VAULT_FOLDER value gives one log
     line and a Result with error True, and the run writes no file (AC17, AC50). The callbacks into
-    the database run in this process, with no HTTP request (AC34)."""
+    the database run in this process, with no HTTP request (AC34). Each override from the vault
+    has the origin `zennotes` (AC93)."""
     config, reason = sources.zennotes.config()
     if config is None:
         if reason == sources.zennotes.NO_VAULT:
@@ -608,7 +612,7 @@ def run_bridge(db, accept=False):
     return sources.zennotes.run(
         config,
         view=lambda: course_view(db),
-        set_override=lambda item_id, fields: set_override(db, item_id, fields),
+        set_override=lambda item_id, fields: set_override(db, item_id, fields, origin="zennotes"),
         create_item=lambda body: create_item(db, body),
         snapshot_path=sources.store.bridge_path(),
         marker=sources.zennotes.zn_marker(),

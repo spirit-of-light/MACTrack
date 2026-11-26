@@ -9888,6 +9888,437 @@ def test_cli_zennotes_holds_lock():
             assert "fake bridge failure" not in log.text(), log.text()
 
 
+# ---- MCT-003 Step 13: edits of `status` and `weight` from the vault ----------------------------------
+
+def db_overrides(b, item_id):
+    """Give the `overridden` object of the row item_id in the database of bridge_env() b."""
+    c = sqlite3.connect(b.db)
+    try:
+        return json.loads(c.execute("SELECT overridden FROM items WHERE id = ?", (item_id,)).fetchone()[0] or "{}")
+    finally:
+        c.close()
+
+
+def view_item(b, item_id):
+    """Give the item item_id of course_view() for the database of bridge_env() b."""
+    import server
+
+    return next(i for i in server.course_view(str(b.db))["items"] if i["id"] == item_id)
+
+
+def all_overrides(b):
+    """Give {id: overridden} for each row in the database of bridge_env() b that has an override."""
+    c = sqlite3.connect(b.db)
+    try:
+        rows_ = c.execute("SELECT id, overridden FROM items").fetchall()
+    finally:
+        c.close()
+    return {i: json.loads(o) for i, o in rows_ if o and json.loads(o)}
+
+
+OVERRIDE_LINE = "override from the vault"
+BR_TASKS = [{"source_id": f"k{n}", "course": BR_COURSE, "title": f"Task {n}"} for n in range(1, 7)]
+
+
+def task_note(b, n):
+    return b.bridge / "MATH 1ZA3" / f"Task {n}.md"
+
+
+# MCT-003 AC93 — an override with an origin records it next to `value` and `at`; an override from
+# POST /api/items/<id> has no `origin` key; merged_items() reads the value as before
+def test_override_origin():
+    import server
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:1])
+        rid = b.ids()["k1"]
+        assert server.set_override(str(b.db), rid, {"done": True, "weight": 4}, origin="zennotes") is True
+        o = db_overrides(b, rid)
+        assert set(o) == {"done", "weight"}, o
+        for entry in o.values():
+            assert set(entry) == {"value", "at", "origin"} and entry["origin"] == "zennotes", o
+            datetime.fromisoformat(entry["at"])
+        it = view_item(b, rid)
+        assert it["done"] is True and it["weight"] == 4, it
+        # With no origin, the entry has `value` and `at` only.
+        assert server.set_override(str(b.db), rid, {"weight": 5}) is True
+        o = db_overrides(b, rid)
+        assert set(o["weight"]) == {"value", "at"} and o["weight"]["value"] == 5, o
+        assert o["done"]["origin"] == "zennotes", o
+        assert server.set_override(str(b.db), rid + 1000, {"weight": 5}, origin="zennotes") is False
+    with InProcess() as s:
+        ingest_ok(s, "avenue", [item("1")])
+        rid = get_items(s)[0]["id"]
+        override_ok(s, rid, {"weight": 5, "done": True})
+        o = overrides_of(get_items(s)[0])
+        assert all(set(e) == {"value", "at"} for e in o.values()) and set(o) == {"weight", "done"}, o
+
+
+# MCT-003 AC22, AC65 — each finished zn status in a task note of a not-done item gives a `done`
+# override with the value true and the origin `zennotes`; the note keeps the user status
+def test_bridge_edit_status_done():
+    values = ("done", "complete", "completed", "x", "cancelled", "canceled")
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS)
+        assert b.run().error is False
+        ids = b.ids()
+        for n, value in enumerate(values, 1):
+            assert note_fields(task_note(b, n))["status"] == ["open"]
+            edit_note(task_note(b, n), status=value)
+        with capture_log() as log:
+            assert b.run().error is False
+        for n, value in enumerate(values, 1):
+            rid = ids[f"k{n}"]
+            o = db_overrides(b, rid)
+            assert set(o) == {"done"} and o["done"]["value"] is True and o["done"]["origin"] == "zennotes", (value, o)
+            assert view_item(b, rid)["done"] is True, value
+            assert note_fields(task_note(b, n))["status"] == [value], value
+        assert len(log_lines(log, OVERRIDE_LINE)) == 6, log.text()
+
+
+# MCT-003 AC117 — the bridge reads `status` in lower case, as zn does: `Done` and `CANCELLED` give
+# `done` true, `In-Progress` after `done` gives `done` false, and `In-Progress` of a not-done item
+# is no edit; the notes keep the user values
+def test_bridge_edit_status_case():
+    with bridge_env() as b:
+        b.ingest("avenue", [BR_TASKS[0], BR_TASKS[1], dict(BR_TASKS[2], done=True), BR_TASKS[3]])
+        assert b.run().error is False
+        ids = b.ids()
+        assert note_fields(task_note(b, 3))["status"] == ["done"]
+        edits = ("Done", "CANCELLED", "In-Progress", "In-Progress")
+        for n, value in enumerate(edits, 1):
+            edit_note(task_note(b, n), status=value)
+        assert b.run().error is False
+        want = (True, True, False, None)
+        for n, (value, done) in enumerate(zip(edits, want), 1):
+            o = db_overrides(b, ids[f"k{n}"])
+            if done is None:
+                assert o == {}, (value, o)
+            else:
+                assert o["done"]["value"] is done and o["done"]["origin"] == "zennotes", (value, o)
+                assert view_item(b, ids[f"k{n}"])["done"] is done, value
+            assert note_fields(task_note(b, n))["status"] == [value], value
+        # The next run sends nothing and writes nothing.
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [], cb.overrides
+
+
+# MCT-003 AC23 — `open` or `in-progress` in the task note of a done item (with no mark) gives a
+# `done` override with the value false; a change between two statuses that are not finished is no
+# edit
+def test_bridge_edit_status_open():
+    with bridge_env() as b:
+        b.ingest("avenue", [dict(BR_TASKS[0], done=True), dict(BR_TASKS[1], done=True), BR_TASKS[2]])
+        assert b.run().error is False
+        ids = b.ids()
+        edit_note(task_note(b, 1), status="open")
+        edit_note(task_note(b, 2), status="in-progress")
+        edit_note(task_note(b, 3), status="in-progress")
+        with capture_log() as log:
+            assert b.run().error is False
+        for n in (1, 2):
+            o = db_overrides(b, ids[f"k{n}"])
+            assert set(o) == {"done"} and o["done"]["value"] is False and o["done"]["origin"] == "zennotes", o
+            assert view_item(b, ids[f"k{n}"])["done"] is False
+        assert db_overrides(b, ids["k3"]) == {}
+        assert [note_fields(task_note(b, n))["status"] for n in (1, 2, 3)] == [["open"], ["in-progress"], ["in-progress"]]
+        assert len(log_lines(log, OVERRIDE_LINE)) == 2, log.text()
+        # A status that is not finished, after a status that is not finished, is no edit.
+        edit_note(task_note(b, 1), status="in-progress")
+        with record_callbacks() as cb:
+            assert b.run().error is False
+        assert cb.overrides == [] and note_fields(task_note(b, 1))["status"] == ["in-progress"], cb.overrides
+
+
+# MCT-003 AC24, AC25 — a user status stays while the MACTrack `done` value does not change; when the
+# item becomes done in MACTrack, the note gets `status: done`
+def test_bridge_status_kept():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:2])
+        assert b.run().error is False
+        ids = b.ids()
+        edit_note(task_note(b, 1), status="cancelled")
+        edit_note(task_note(b, 2), status="in-progress")
+        assert b.run().error is False
+        assert db_overrides(b, ids["k1"])["done"]["value"] is True and db_overrides(b, ids["k2"]) == {}
+        for _ in range(2):
+            with record_callbacks() as cb:
+                assert b.run().written == []
+            assert cb.overrides == []
+            assert note_fields(task_note(b, 1))["status"] == ["cancelled"]
+            assert note_fields(task_note(b, 2))["status"] == ["in-progress"]
+        # A sync that changes another key: the run writes the weights, and the statuses stay.
+        b.ingest("avenue", [dict(BR_TASKS[0], weight=3), dict(BR_TASKS[1], weight=4)])
+        assert b.run().error is False
+        one, two = note_fields(task_note(b, 1)), note_fields(task_note(b, 2))
+        assert (one["status"], one["weight"]) == (["cancelled"], ["3"]), one
+        assert (two["status"], two["weight"]) == (["in-progress"], ["4"]), two
+        # AC25: the item becomes done in MACTrack, and the note gets `status: done`.
+        b.ingest("avenue", [dict(BR_TASKS[0], weight=3), dict(BR_TASKS[1], weight=4, done=True)])
+        with record_callbacks() as cb:
+            assert b.run().error is False
+        assert cb.overrides == [], cb.overrides
+        assert note_fields(task_note(b, 2))["status"] == ["done"]
+        assert note_fields(task_note(b, 1))["status"] == ["cancelled"]
+
+
+# MCT-003 AC26 — the task note of an item with a mark gets `status: done` again after the user sets
+# another status, and MACTrack gets no `done` override
+def test_bridge_mark_forces_done():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        rid = b.ids()["q1"]
+        quiz = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+        assert note_fields(quiz)["status"] == ["done"]
+        for value in ("open", "In-Progress"):
+            edit_note(quiz, status=value)
+            with capture_log() as log:
+                assert b.run().error is False
+            assert db_overrides(b, rid) == {} and view_item(b, rid)["done"] is True, value
+            assert note_fields(quiz)["status"] == ["done"], value
+            assert log_lines(log, OVERRIDE_LINE) == [], log.text()
+        # A finished status other than `done` agrees with the mark: it stays, and nothing is sent.
+        edit_note(quiz, status="cancelled")
+        assert b.run().error is False
+        assert db_overrides(b, rid) == {} and note_fields(quiz)["status"] == ["cancelled"]
+
+
+# MCT-003 AC29 — a number in `weight` gives a `weight` override, also in an event note; a value that
+# is not a number and a removed key give no override, and the note keeps its value until MACTrack
+# changes
+def test_bridge_edit_weight():
+    from sources import zennotes as zn
+
+    for text, want in (("7", 7), ("-1.5", -1.5), ("+2", 2), (".5", 0.5), ("3.", 3.0)):
+        got = zn.read_number(text)
+        assert got == want and type(got) is type(want), (text, got)
+    for text in ("heavy", "", "1e3", "nan", "inf", "0x10", "1_000", "1,5", " 7", "1" * 400 + ".5", "9" * 5000, None):
+        assert zn.read_number(text) is None, text
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        assert b.run().error is False
+        ids = b.ids()
+        folder = b.bridge / "MATH 1ZA3"
+        edit_note(folder / "Homework 3.md", weight=7)
+        edit_note(folder / "Assignment 1.md", weight=12.5)
+        edit_note(folder / "Midterm 1.md", weight=20)
+        edit_note(folder / "Lab 2.md", weight="heavy")
+        edit_note(folder / "Reading reflection.md", remove=["weight"])
+        edit_note(folder / "Test 1.md", weight=-1.5)
+        with capture_log() as log:
+            assert b.run().error is False
+        sent = {"h1": 7, "a1": 12.5, "e1": 20, "t1": -1.5}
+        got = all_overrides(b)
+        assert set(got) == {ids[s] for s in sent}, got
+        for sid, weight in sent.items():
+            o = got[ids[sid]]
+            assert set(o) == {"weight"} and o["weight"]["value"] == weight and o["weight"]["origin"] == "zennotes", (sid, o)
+            assert view_item(b, ids[sid])["weight"] == weight, sid
+        assert len(log_lines(log, OVERRIDE_LINE)) == 4, log.text()
+        assert note_fields(folder / "Homework 3.md")["weight"] == ["7"]
+        assert note_fields(folder / "Midterm 1.md")["weight"] == ["20"]
+        assert note_fields(folder / "Lab 2.md")["weight"] == ["heavy"]
+        assert "weight" not in note_fields(folder / "Reading reflection.md")
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [], cb.overrides
+        # A MACTrack change of the weight goes into a note with a refused value.
+        changed = {"l1": 6, "o1": 9}
+        b.ingest("avenue", [dict(it, weight=changed.get(it["source_id"], it.get("weight"))) for it in BR_ITEMS])
+        assert b.run().error is False
+        assert note_fields(folder / "Lab 2.md")["weight"] == ["6"]
+        assert note_fields(folder / "Reading reflection.md")["weight"] == ["9"]
+        assert set(all_overrides(b)) == {ids[s] for s in sent}
+
+
+# MCT-003 AC30 — an edit of an owned key gives no override, and the note has the MACTrack values
+# again after the run; this is also true for a changed and for a removed `mactrack_id`
+def test_bridge_owned_keys_no_override():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        quiz = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+        want = note_fields(quiz)
+        cases = [({"mark": 1}, ()), ({"out_of": 99}, ()), ({"course": "OTHER 1000"}, ()), ({"kind": "lab"}, ()),
+                 ({"url": "https://avenue.mcmaster.ca/other"}, ()), ({"mactrack_missing": True}, ()),
+                 ({"mactrack_id": 999}, ()), ({}, ["mactrack_id"]), ({}, ["mark", "out_of", "url", "kind"])]
+        for values, remove in cases:
+            edit_note(quiz, remove=remove, **values)
+            with capture_log() as log:
+                assert b.run().error is False, values
+            assert all_overrides(b) == {}, (values, remove)
+            assert note_fields(quiz) == want, (values, remove, quiz.read_text())
+            assert log_lines(log, OVERRIDE_LINE) == [] and md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md",
+                                                                                    "MATH 1ZA3/Quiz 1.md"]
+
+
+# MCT-003 AC31 — a user edit of a shared key and a different sync change of the same key: MACTrack
+# has the user value as an override, and the note keeps it, also after a later sync
+def test_bridge_user_wins_sync():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[5:6])
+        assert b.run().error is False
+        rid = b.ids()["h1"]
+        note = b.bridge / "MATH 1ZA3" / "Homework 3.md"
+        b.ingest("avenue", [dict(BR_ITEMS[5], weight=4)])
+        edit_note(note, weight=6)
+        assert b.run().error is False
+        o = db_overrides(b, rid)
+        assert o["weight"]["value"] == 6 and o["weight"]["origin"] == "zennotes", o
+        assert view_item(b, rid)["weight"] == 6 and note_fields(note)["weight"] == ["6"]
+        b.ingest("avenue", [dict(BR_ITEMS[5], weight=8)])
+        assert b.run().error is False
+        assert db_overrides(b, rid) == o and view_item(b, rid)["weight"] == 6
+        assert note_fields(note)["weight"] == ["6"]
+
+
+# MCT-003 AC32 — after a run that sent edits, a second run with no change sends no override and
+# writes no file
+def test_bridge_second_run_no_override():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        edit_note(folder / "Homework 3.md", status="Done", weight=3)
+        edit_note(folder / "Lab 2.md", status="in-progress", weight=1)
+        edit_note(folder / "Midterm 1.md", weight=25)
+        assert b.run().error is False
+        assert len(all_overrides(b)) == 3
+        before, overrides = tree_state(b.bridge), all_overrides(b)
+        for _ in range(2):
+            with record_callbacks() as cb, capture_log() as log:
+                result = b.run()
+            assert result.error is False and result.written == [], result.written
+            assert cb.overrides == [] and log_lines(log, OVERRIDE_LINE) == [], cb.overrides
+            assert tree_state(b.bridge) == before
+        assert all_overrides(b) == overrides
+
+
+# MCT-003 AC34 — the run sends all edits to set_override() in process before it writes a note, with
+# no HTTP request; an exception from set_override() stops the run before the first write, and the
+# next run sends the edits
+def test_bridge_edits_before_writes():
+    import server
+    from sources import zennotes as zn
+
+    def no_http(*a, **kw):
+        raise AssertionError("an HTTP request")
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:3])
+        assert b.run().error is False
+        ids = b.ids()
+        edit_note(task_note(b, 1), status="done")
+        edit_note(task_note(b, 3), weight=3)
+        b.ingest("avenue", [dict(BR_TASKS[0], weight=1), BR_TASKS[1], dict(BR_TASKS[2], title="Task 3b")])
+        events = []
+        real_override, real_write = server.set_override, zn.write_atomic
+
+        def override(*a, **kw):
+            events.append(("override", a[1]))
+            return real_override(*a, **kw)
+
+        def write(dir_fd, name, *a, **kw):
+            events.append(("write", name))
+            return real_write(dir_fd, name, *a, **kw)
+        with replace_attr(server, "set_override", override), replace_attr(zn, "write_atomic", write), \
+                replace_attr(urllib.request, "urlopen", no_http):
+            assert b.run().error is False
+        assert events[:2] == [("override", ids["k1"]), ("override", ids["k3"])], events
+        assert {e[0] for e in events[2:]} == {"write"} and len(events) > 2, events
+        one, three = note_fields(task_note(b, 1)), note_fields(task_note(b, 3))
+        assert (one["status"], one["weight"]) == (["done"], ["1"]), one
+        assert (three["weight"], three["title"]) == (["3"], ["Task 3b"]), three
+        assert db_overrides(b, ids["k1"])["done"]["value"] is True and db_overrides(b, ids["k3"])["weight"]["value"] == 3
+
+        # An exception from set_override(): no note and no snapshot changes, the log has the type only.
+        edit_note(task_note(b, 2), status="done")
+        b.ingest("avenue", [dict(BR_TASKS[0], weight=1), dict(BR_TASKS[1], weight=5), dict(BR_TASKS[2], title="Task 3b")])
+        before, snap = tree_state(b.bridge), b.snapshot.read_bytes()
+
+        def fails(*a, **kw):
+            raise RuntimeError("fake-secret-text")
+        with replace_attr(server, "set_override", fails), capture_log() as log:
+            result = b.run()
+        assert result.error is True and result.written == [], result.written
+        assert tree_state(b.bridge) == before and b.snapshot.read_bytes() == snap
+        assert "fake-secret-text" not in log.text() and "RuntimeError" in log.text(), log.text()
+        assert db_overrides(b, ids["k2"]) == {}
+        assert b.run().error is False
+        assert db_overrides(b, ids["k2"])["done"]["value"] is True
+        two = note_fields(task_note(b, 2))
+        assert (two["status"], two["weight"]) == (["done"], ["5"]), two
+
+
+# MCT-003 AC60, AC76 override part — a title that the user changed gives no `title` override, also
+# when the MACTrack title changes
+def test_bridge_title_edit_not_sent():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:1])
+        assert b.run().error is False
+        rid = b.ids()["k1"]
+        edit_note(task_note(b, 1), title="My own title")
+        for title in ("Task 1", "Task 1 (new)"):
+            b.ingest("avenue", [dict(BR_TASKS[0], title=title)])
+            with capture_log() as log:
+                assert b.run().error is False
+            assert db_overrides(b, rid) == {} and view_item(b, rid)["title"] == title, title
+            assert note_fields(task_note(b, 1))["title"] == ["My own title"]
+            assert log_lines(log, OVERRIDE_LINE) == [], log.text()
+
+
+# MCT-003 AC18 run part, AC87 item 3 — the titles of AC87: the note has the title with the changes
+# of AC82 and AC86 only and no other new key; the next run sends no override and writes no file
+def test_bridge_odd_titles_no_override():
+    from sources import frontmatter as fm
+
+    titles = ["line\nbreak", "---", "a: b", "a # b", "#x", '"', "\\", "'", " lead", "trail ", "[a]", "{a}",
+              "- x", "&x", "*x", "!x", "|x", ">x", "%x", "@x", '"x"', "'x'", 'it\'s "x"', "a\\b's", "[[Note]]",
+              "esc\x1bx", "nel\x85x", "ls x", "true", "123", ""]
+    items = [{"source_id": f"o{n}", "course": BR_COURSE, "title": t} for n, t in enumerate(titles)]
+    with bridge_env() as b:
+        b.ingest("avenue", items)
+        assert b.run().error is False
+        ids = b.ids()
+        snap = b.snap()["items"]
+        for n, title in enumerate(titles):
+            path = b.bridge / snap[str(ids[f"o{n}"])]["path"]
+            fields = note_fields(path)
+            assert fields["title"] == [fm.clean(title)] and "[[" not in fields["title"][0], (title, fields)
+            assert set(fields) == {"tags", "status", "mactrack_id", "title", "course", "kind"}, (title, fields)
+        before = tree_state(b.bridge)
+        with capture_log() as log:
+            result = b.run()
+        assert result.error is False and result.written == [], result.written
+        assert tree_state(b.bridge) == before and all_overrides(b) == {}
+        assert log_lines(log, OVERRIDE_LINE) == [], log.text()
+
+
+# MCT-003 AC94 — one log line for each override from the vault, with the `mactrack_id` and the key
+# name, and with no value; a run with no override writes no such line
+def test_bridge_override_log():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:3])
+        assert b.run().error is False
+        ids = b.ids()
+        edit_note(task_note(b, 1), status="Completed", weight=47)
+        edit_note(task_note(b, 2), weight=7.25)
+        edit_note(task_note(b, 3), status="in-progress")
+        with capture_log() as log:
+            assert b.run().error is False
+        lines = log_lines(log, OVERRIDE_LINE)
+        assert sorted(lines) == sorted([
+            f"zennotes: override from the vault: item {ids['k1']}, key status",
+            f"zennotes: override from the vault: item {ids['k1']}, key weight",
+            f"zennotes: override from the vault: item {ids['k2']}, key weight"]), lines
+        for value in ("Completed", "47", "7.25", "in-progress", "True"):
+            assert value not in log.text(), (value, log.text())
+        with capture_log() as log:
+            assert b.run().error is False
+        assert log_lines(log, OVERRIDE_LINE) == [], log.text()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

@@ -842,15 +842,21 @@ def push_mt(record, key, value):
     return True
 
 
-# ---- The run (spec MCT-003 AC1-AC3, AC6-AC9, AC11-AC14, AC19-AC21, AC42, AC51, AC53, AC54, AC64,
-# AC76, AC80, AC81, AC90, AC106, plan decisions 3, 5 and 8) -------------------------------------------
+# ---- The run (spec MCT-003 AC1-AC3, AC6-AC9, AC11-AC14, AC19-AC26, AC29-AC32, AC34, AC42, AC51,
+# AC53, AC54, AC60, AC64, AC65, AC76, AC80, AC81, AC90, AC93, AC94, AC106, AC117, plan decisions 3,
+# 4, 5 and 8) ------------------------------------------------------------------------------------------
 #
-# A run reads the bridge folder, matches each note to an item, and writes the MACTrack values into
-# the notes. It writes a note only when its text changes (AC51). It never renames, moves or deletes
-# a note. This version of the run sends no override and makes no item: the edits from the vault
-# come in later steps of the plan.
+# A run reads the bridge folder, matches each note to an item, sends the edits of `status` and
+# `weight` from the vault to set_override(), and then writes the MACTrack values into the notes. It
+# writes a note only when its text changes (AC51). It never renames, moves or deletes a note. This
+# version of the run makes no item, and it reads no edit of `due` and `when`: these come in later
+# steps of the plan.
 
 SHARED_KEYS = ("status", "due", "when", "weight")  # the shared keys of an item note (spec terms)
+EDIT_KEYS = ("status", "weight")  # the shared keys whose vault edits this version of the run sends
+# The zn statuses that mean finished. zn reads `status` in lower case (AC65, AC117).
+FINISHED = ("done", "complete", "completed", "x", "cancelled", "canceled")
+_NUMBER = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 
 
 class Result:
@@ -917,6 +923,105 @@ def _mt_value(item, key):
 def _shared_keys(event):
     """Give the shared keys of a task note or of an event note."""
     return ("when", "weight") if event else ("status", "due", "weight")
+
+
+def _note_value(fields, key):
+    """Give the value of a key of a note as the snapshot keeps it: the first item, or None for a
+    key that the note does not have."""
+    values = fields.get(key)
+    return values[0] if values else None
+
+
+def finished(status):
+    """True when a note status is a finished zn status, in each letter case (AC65, AC117)."""
+    return isinstance(status, str) and status.lower() in FINISHED
+
+
+def read_number(text):
+    """Give the number of a note value (`weight`), or None when the value is not a decimal number.
+    A value with no `.` gives an int. A value that is not finite gives None. A value with more
+    digits than int() reads (sys.int_info) gives None."""
+    if not isinstance(text, str) or not _NUMBER.fullmatch(text):
+        return None
+    if "." not in text:
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    value = float(text)
+    return value if value not in (float("inf"), float("-inf")) else None
+
+
+def vault_edits(fields, item, record):
+    """Give (override, keys) for the vault edits of `status` and `weight` in one note (plan decision
+    4). fields are the note fields, item is the item of course_view(), and record is the snapshot
+    record of the note. override has the fields for set_override(), and keys has the note keys that
+    give them.
+
+    A key is a vault change only when the note value differs from the last note value in the
+    snapshot. A record with no note value for the key gives no edit. Then:
+    - `status`: a finished status (FINISHED, in each letter case) means `done` true (AC22, AC65,
+      AC117). Another status means `done` false, but only when the last note value was a finished
+      status (AC23). A change from a status that is not finished to another status that is not
+      finished is no edit (AC24, AC25). An item with a mark gets no `done` edit (AC26).
+    - `weight`: a decimal number gives a `weight` override (AC29). Each other value, and a removed
+      key, gives no edit.
+    A value that is the same as the current MACTrack value is no edit. The owned keys and `title`
+    never give an edit (AC30, AC60, AC76)."""
+    override, keys = {}, []
+    entries = record.get("keys")
+    if not isinstance(entries, dict):
+        return override, keys
+    for key in EDIT_KEYS:
+        if key not in _shared_keys(is_event(item)):
+            continue
+        entry = entries.get(key)
+        if not isinstance(entry, dict) or "note" not in entry:
+            continue
+        value = _note_value(fields, key)
+        if value == entry["note"]:
+            continue
+        if key == "status":
+            if value is None:
+                continue
+            if finished(value):
+                want = True
+            elif finished(entry["note"]):
+                want = False
+            else:
+                continue
+            if _same(want, _mt_value(item, key)) or item.get("mark") is not None:
+                continue
+            override["done"] = want
+        else:
+            number = read_number(value)
+            if number is None or _same(number, _mt_value(item, key)):
+                continue
+            override["weight"] = number
+        keys.append(key)
+    return override, keys
+
+
+def _keep(key, n, item, record):
+    """True when the run keeps the note value of an edit key, and does not write the MACTrack value
+    (plan decision 4). The note n has a snapshot record.
+
+    A key that sent an edit in this run keeps the vault value. A `status` stays while it agrees
+    with the MACTrack `done` value: a finished status for a done item, another status for an item
+    that is not done (AC24, AC25, AC26). A `weight` stays while the MACTrack value is the same as
+    the last MACTrack value in the snapshot. Thus a value that the run refused stays in the note
+    until MACTrack changes."""
+    if key in n.get("edited", ()):
+        return True
+    if key == "status":
+        value = _note_value(n["fields"], key)
+        return value is not None and finished(value) == _mt_value(item, key)
+    entries = record.get("keys")
+    entry = entries.get(key) if isinstance(entries, dict) else None
+    if not isinstance(entry, dict) or "note" not in entry:
+        return False
+    mt = entry.get("mt")
+    return isinstance(mt, list) and bool(mt) and _same(mt[-1], _mt_value(item, key))
 
 
 def _remember(record, item, path, final, title):
@@ -1041,7 +1146,8 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     """Do one run of the bridge, and give a Result.
 
     root is the Config of config(). view() gives course_view() of MACTrack. set_override(item_id,
-    fields) and create_item(body) are the MACTrack callbacks; this version of the run calls neither.
+    fields) and create_item(body) are the MACTrack callbacks; this version of the run does not call
+    create_item().
     snapshot_path is the path of zennotes.json (None gives store.bridge_path()). marker is the zn
     setting of zn_marker(). readback and accept are for the edits from the vault (AC92, AC96).
 
@@ -1053,15 +1159,28 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     each copy (AC73, spec F4). A note that the run
     skips (AC71, AC98-AC100, AC103) keeps its snapshot record, and its item gets no second note
     (AC105). Above MAX_ENTRIES files and folders, the run reads no note, writes no file and gives
-    error True (AC101). Then the run writes the course notes (AC8, AC53, AC54,
-    AC80), updates the note of each item, makes the note of each item with no note (AC1-AC9), marks
-    the note of a deleted item with `mactrack_missing: true` (AC14), and writes the snapshot (AC106).
+    error True (AC101).
+
+    The edits from the vault (plan decision 4): for each note with a snapshot record, vault_edits()
+    gives the edits of `status` and `weight`. The run sends them to set_override(), one call for
+    each item, before it writes a note (AC34). It writes one log line for each override, with the
+    `mactrack_id` and the key name, and with no value (AC94). Then it gets view() again, so the
+    notes get the values with the overrides. A note keeps the vault value of a key with an edit, a
+    `status` that agrees with the MACTrack `done` value (AC24, AC25), and a refused value until
+    MACTrack changes (_keep()). An exception from set_override() is an error of the run: the run
+    writes no note and no snapshot, so the next run reads the same edits again.
+
+    Then the run writes the course notes (AC8, AC53, AC54, AC80), updates the note of each item,
+    makes the note of each item with no note (AC1-AC9), marks the note of a deleted item with
+    `mactrack_missing: true` (AC14), and writes the snapshot (AC106). The snapshot gets the note
+    values and the MACTrack values after the run, so a second run sends nothing (AC32).
 
     The title rule (AC11, AC76): the run writes a new MACTrack title only when the `title` of the
     note is the last title that the bridge wrote, or when the note has no snapshot record. With the
     snapshot state `absent` or `bad`, no note has a record (AC90). With the state `foreign`, the run
     writes no shared key and no title into a note that exists, and does not write the snapshot
-    (AC107). The run never calls a callback other than view() in this version."""
+    (AC107). With a state other than `ok`, or for a note with no record, the run sends no override
+    (AC90, AC107)."""
     result = Result()
     old, state = load_snapshot(snapshot_path)
     snap = json.loads(json.dumps(old))
@@ -1073,7 +1192,7 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
         return result
     dirs = _Dirs(root_fd)
     try:
-        if _run(dirs, view, snap, state, marker, result) and state != "foreign" and (
+        if _run(dirs, view, set_override, snap, state, marker, result) and state != "foreign" and (
                 state != "ok" or snap != old):
             try:
                 save_snapshot(snapshot_path, snap)
@@ -1085,20 +1204,28 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     return result
 
 
-def _run(dirs, view, snap, state, marker, result):
-    """The body of run(). Give True when the run came to its end, so the snapshot can be written."""
-    found = scan(dirs.fds[()])
-    if found.error:
-        result.error = True
-        return False
+def _view(view, result):
+    """Give (items, courses) of view(), or None after an error of the run with one log line."""
     try:
         data = view()
     except Exception as e:
         log.error("zennotes: the MACTrack data cannot be read: %s", type(e).__name__)
         result.error = True
-        return False
+        return None
     items = [it for it in data.get("items") or () if isinstance(it, dict) and isinstance(it.get("id"), int)]
-    courses = data.get("courses") or {}
+    return items, data.get("courses") or {}
+
+
+def _run(dirs, view, set_override, snap, state, marker, result):
+    """The body of run(). Give True when the run came to its end, so the snapshot can be written."""
+    found = scan(dirs.fds[()])
+    if found.error:
+        result.error = True
+        return False
+    got = _view(view, result)
+    if got is None:
+        return False
+    items, courses = got
     foreign = state == "foreign"
     records = snap["items"]
     skipped = set(found.skipped)
@@ -1131,57 +1258,92 @@ def _run(dirs, view, snap, state, marker, result):
             course_notes.append(n)
         # Each other note is a note of the user. This version of the run does not read it.
 
-    by_id = {}
+    def match(items, quiet):
+        """Match the item notes to the items. Give (item_of, owner, gone, kept, hidden). quiet
+        writes no log line, for the second match after the edits."""
+        by_id = {}
+        for it in items:
+            for i in it.get("ids") or [it["id"]]:
+                by_id.setdefault(i, it)
+
+        def item_of(mid):
+            ids = [int(mid)] if mid.isascii() and mid.isdigit() else []
+            rec = records.get(mid)
+            if isinstance(rec, dict) and isinstance(rec.get("ids"), list):
+                ids += [i for i in rec["ids"] if isinstance(i, int)]
+            return next((by_id[i] for i in ids if i in by_id), None)
+
+        # Two or more notes of one item: the run reads and writes only one note, and each other note is
+        # a copy with one log line (AC73). The note at the snapshot path of the item wins. A write puts
+        # a new file at the path (os.replace, AC20), so the creation time of the written note is not
+        # its age (spec F4). Only when no note is at the snapshot path, the oldest note of older()
+        # wins. The notes of a deleted item follow the same rule.
+        groups, lost = {}, {}
+        for n in item_notes:
+            it = item_of(n["mid"])
+            if it is not None:
+                groups.setdefault(it["id"], []).append(n)
+            elif n["mid"] in records or (n["mid"].isascii() and n["mid"].isdigit()):
+                lost.setdefault(n["mid"], []).append(n)
+
+        def oldest(group):
+            n = _oldest([c for c in group if c["by_path"]] or group)
+            for copy in sorted((c for c in group if c is not n), key=lambda c: c["path"]):
+                if not quiet:
+                    log.warning("zennotes: skipped note %s, a copy of the note %s", show(copy["path"]), show(n["path"]))
+            return n
+
+        owner = {item_id: oldest(groups[item_id]) for item_id in sorted(groups)}
+        gone = [oldest(lost[mid]) for mid in sorted(lost)]
+        # An item whose note the run skipped keeps its note and its record: the run makes no second
+        # note (AC105). kept has the items whose snapshot path the run skipped. hidden has the items
+        # whose snapshot path the scan did not find while the run skipped an entry: the user can have
+        # moved the note into a skipped folder (AC100) or to a skipped name, so a new note can be a
+        # second note. An item of kept or hidden whose note the run found at another path is updated
+        # at that path (AC13); for example, a course folder that became a link after a move (AC63).
+        kept, hidden = set(), set()
+        files = {f.path for f in found.files}
+        for mid, rec in records.items():
+            if isinstance(rec, dict) and isinstance(rec.get("path"), str) and rec["path"]:
+                path = tuple(rec["path"].split("/"))
+                it = item_of(mid)
+                if it is None:
+                    continue
+                if _under(path, skipped):
+                    kept.add(it["id"])
+                elif skipped and path not in files:
+                    hidden.add(it["id"])
+        return item_of, owner, gone, kept, hidden
+
+    item_of, owner, gone, kept, hidden = match(items, False)
+
+    # The edits from the vault, before the first write (AC34, plan decision 4). Only a note with a
+    # record in a snapshot of the state `ok` gives edits (AC90, AC107).
+    sent = False
     for it in items:
-        for i in it.get("ids") or [it["id"]]:
-            by_id.setdefault(i, it)
-
-    def item_of(mid):
-        ids = [int(mid)] if mid.isascii() and mid.isdigit() else []
-        rec = records.get(mid)
-        if isinstance(rec, dict) and isinstance(rec.get("ids"), list):
-            ids += [i for i in rec["ids"] if isinstance(i, int)]
-        return next((by_id[i] for i in ids if i in by_id), None)
-
-    # Two or more notes of one item: the run reads and writes only one note, and each other note is
-    # a copy with one log line (AC73). The note at the snapshot path of the item wins. A write puts
-    # a new file at the path (os.replace, AC20), so the creation time of the written note is not
-    # its age (spec F4). Only when no note is at the snapshot path, the oldest note of older()
-    # wins. The notes of a deleted item follow the same rule.
-    groups, lost = {}, {}
-    for n in item_notes:
-        it = item_of(n["mid"])
-        if it is not None:
-            groups.setdefault(it["id"], []).append(n)
-        elif n["mid"] in records or (n["mid"].isascii() and n["mid"].isdigit()):
-            lost.setdefault(n["mid"], []).append(n)
-
-    def oldest(group):
-        n = _oldest([c for c in group if c["by_path"]] or group)
-        for copy in sorted((c for c in group if c is not n), key=lambda c: c["path"]):
-            log.warning("zennotes: skipped note %s, a copy of the note %s", show(copy["path"]), show(n["path"]))
-        return n
-
-    owner = {item_id: oldest(groups[item_id]) for item_id in sorted(groups)}
-    gone = [oldest(lost[mid]) for mid in sorted(lost)]
-    # An item whose note the run skipped keeps its note and its record: the run makes no second
-    # note (AC105). kept has the items whose snapshot path the run skipped. hidden has the items
-    # whose snapshot path the scan did not find while the run skipped an entry: the user can have
-    # moved the note into a skipped folder (AC100) or to a skipped name, so a new note can be a
-    # second note. An item of kept or hidden whose note the run found at another path is updated
-    # at that path (AC13); for example, a course folder that became a link after a move (AC63).
-    kept, hidden = set(), set()
-    files = {f.path for f in found.files}
-    for mid, rec in records.items():
-        if isinstance(rec, dict) and isinstance(rec.get("path"), str) and rec["path"]:
-            path = tuple(rec["path"].split("/"))
-            it = item_of(mid)
-            if it is None:
-                continue
-            if _under(path, skipped):
-                kept.add(it["id"])
-            elif skipped and path not in files:
-                hidden.add(it["id"])
+        n = owner.get(it["id"])
+        rec = records.get(n["mid"]) if n is not None and state == "ok" else None
+        if not isinstance(rec, dict):
+            continue
+        override, keys = vault_edits(n["fields"], it, rec)
+        if not override:
+            continue
+        try:
+            set_override(it["id"], override)
+        except Exception as e:
+            log.error("zennotes: the override of item %s cannot be recorded: %s", n["mid"], type(e).__name__)
+            result.error = True
+            return False
+        sent = True
+        n["edited"] = keys
+        for key in keys:
+            log.warning("zennotes: override from the vault: item %s, key %s", n["mid"], key)
+    if sent:
+        got = _view(view, result)
+        if got is None:
+            return False
+        items, courses = got
+        item_of, owner, gone, kept, hidden = match(items, True)
 
     # The course notes first, so that `<course>/<course>.md` is the name of the course note (AC53).
     for code in sorted(courses, key=str):
@@ -1254,6 +1416,13 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
     # The title rule (AC11, AC76): a title that the user changed stays.
     if rec is not None and isinstance(rec.get("title"), str) and first(fields.get("title", [])) != rec["title"]:
         set_.pop("title")
+    # The edit rule (plan decision 4): a vault value that the run keeps is not written over. A note
+    # with no record gets the MACTrack values (AC90).
+    if rec is not None and not foreign:
+        for key in EDIT_KEYS:
+            if key in _shared_keys(is_event(it)) and _keep(key, n, it, rec):
+                set_.pop(key, None)
+                remove = [k for k in remove if k != key]
     if foreign:
         for key in SHARED_KEYS + ("title",):
             set_.pop(key, None)
