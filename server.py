@@ -36,6 +36,7 @@ MAX_BODY = 20 * 1024 * 1024  # outline PDFs are the largest bodies
 MAX_PDF_PAGES = 50  # course outlines are a few pages; bounds pypdf work on untrusted bytes
 MAX_DOCX_XML = 10 * 1024 * 1024  # uncompressed word/document.xml cap: bounds zip-bomb work on untrusted bytes
 SYNC_PERIOD_MIN = 180  # the timer syncs at start and then after each period (spec MCT-001 AC46)
+POLL_PERIOD_S = 60  # the poll compares the bridge folder after each period in seconds (spec MCT-003 AC52)
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 log = logging.getLogger("mactrack")
@@ -802,6 +803,9 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     timer_stop = None  # the Event that stops the timer thread of start_timer()
+    poll_stop = None  # the Event that stops the poll thread of start_poll() (MCT-003)
+    poll_thread = None  # the poll thread of start_poll()
+    poll_last = None  # the last poll state of the bridge folder (sources.zennotes.poll_state())
 
     def server_bind(self):
         # Skip HTTPServer's socket.getfqdn() reverse lookup: it stalls ~35s on this Mac.
@@ -830,9 +834,107 @@ class Server(ThreadingHTTPServer):
                 log.error("sync failed: %s", type(e).__name__)
             # The bridge runs after each sync, also after a sync that failed, and before the lock is
             # released (MCT-003 AC38, AC47, AC48). A bridge error goes only to the log (AC49).
-            bridge_error(self.bridge)
+            self.locked_bridge()
         finally:
             release_lock(fd)
+
+    def locked_bridge(self):
+        """Do one bridge run, self.bridge(), while the caller holds sync.lock (MCT-003 AC47).
+
+        After a run with no exception, the poll records the bridge folder again, so the writes of the
+        run start no poll run (AC51, AC52). After an exception, the poll keeps its old state, so the
+        next poll starts a run again (AC118). bridge_error() writes the exception type only (AC41)."""
+        done = []
+
+        def run():
+            result = self.bridge()
+            done.append(True)
+            return result
+        bridge_error(run)
+        if done and self.poll_stop is not None:
+            try:
+                state = self.poll_scan()
+            except Exception as e:
+                log.error("zennotes: poll scan failed: %s", type(e).__name__)
+                return
+            with self.poll_mutex:
+                self.poll_last = state
+
+    def poll_scan(self):
+        """Give the poll state of the bridge folder (sources.zennotes.poll_state()), or None when
+        config() gives no bridge folder. This reads no note (AC52)."""
+        config, _ = sources.zennotes.config()
+        if config is None:
+            return None
+        return sources.zennotes.poll_state(config)
+
+    def poll_once(self):
+        """Do one poll (MCT-003 AC52). Compare the bridge folder with the last state. Start a run only
+        when an mtime changed, or a file was added or removed. The first state starts no run.
+
+        The run takes sync.lock with no wait, and holds it while it reads and writes the vault (AC47).
+        When another holder has the lock, start no run and keep the old state, so the next poll tries
+        again (AC46). Give True when a run started."""
+        state = self.poll_scan()
+        if state is None:
+            return False
+        with self.poll_mutex:
+            if self.poll_last is None:
+                self.poll_last = state
+                return False
+            if state == self.poll_last:
+                return False
+        fd = take_lock(self.lock_path)
+        if fd is None:
+            log.info("zennotes: poll run not started, another run holds the lock")
+            return False
+        try:
+            self.locked_bridge()
+        finally:
+            release_lock(fd)
+        return True
+
+    def start_poll(self, period=POLL_PERIOD_S):
+        """Start the poll thread and give it (MCT-003 AC40, AC52). The thread records the bridge folder
+        at once, then does poll_once() after each period in seconds.
+
+        With no MACTRACK_VAULT, write exactly one log line, start no thread and give None (AC77). The
+        thread catches each exception, writes its type only (AC41, AC118), keeps the old state, and
+        continues at the next period."""
+        if sources.zennotes.config()[1] == sources.zennotes.NO_VAULT:
+            sources.zennotes.log.warning("zennotes: %s", sources.zennotes.NO_VAULT)
+            return None
+        self.poll_mutex, self.poll_last = threading.Lock(), None
+        stop = self.poll_stop = threading.Event()
+
+        def poll():
+            first = True
+            while True:
+                try:
+                    if first:
+                        state = self.poll_scan()
+                        with self.poll_mutex:
+                            if self.poll_last is None:
+                                self.poll_last = state  # a run after a sync can record it first
+                    else:
+                        self.poll_once()
+                except Exception as e:
+                    log.error("zennotes: poll failed: %s", type(e).__name__)
+                first = False
+                if stop.wait(period):
+                    return
+
+        t = self.poll_thread = threading.Thread(target=poll, name="zennotes-poll", daemon=True)
+        t.start()
+        return t
+
+    def stop_poll(self):
+        """Stop the poll thread, and wait for the end of a poll that runs now."""
+        if self.poll_stop is not None:
+            self.poll_stop.set()
+        t = self.poll_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(30)
 
     def start_timer(self, period=SYNC_PERIOD_MIN * 60):
         """Start the timer thread and give it. The thread starts a sync at once and then one after each
@@ -859,6 +961,7 @@ class Server(ThreadingHTTPServer):
 
     def server_close(self):
         self.stop_timer()
+        self.stop_poll()
         super().server_close()
 
 
@@ -956,6 +1059,7 @@ def main(argv=None, db=HERE / "tracker.db"):
         return bridge_once(db, accept=args.accept_edits)
     srv = make_server(db=db, frontend=os.environ.get("MACTRACK_FRONTEND", FRONTEND))
     srv.start_timer()  # the server listens now: a sync at once, then every SYNC_PERIOD_MIN minutes (AC46)
+    srv.start_poll()  # the vault poll after each POLL_PERIOD_S seconds; with no vault, one log line (MCT-003 AC77)
     srv.serve_forever()
     return 0
 

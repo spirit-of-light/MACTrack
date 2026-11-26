@@ -6072,12 +6072,15 @@ def test_timer_period():
         time.sleep(0.8)
         assert len(fake.calls) == 2, "the stopped timer started a sync"
 
-    # main() without --sync starts the timer before it serves.
+    # main() without --sync starts the timer, then the vault poll (MCT-003 Step 18), before it serves.
     order = []
 
     class Srv:
         def start_timer(self, *a, **kw):
             order.append(("start_timer", a, kw))
+
+        def start_poll(self, *a, **kw):
+            order.append(("start_poll", a, kw))
 
         def serve_forever(self):
             order.append(("serve_forever", (), {}))
@@ -6086,7 +6089,7 @@ def test_timer_period():
     try:
         with replace_attr(server, "make_server", lambda *a, **kw: Srv()):
             assert server.main([], db=d / "tracker.db") == 0
-        assert order == [("start_timer", (), {}), ("serve_forever", (), {})], order
+        assert order == [("start_timer", (), {}), ("start_poll", (), {}), ("serve_forever", (), {})], order
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -11399,6 +11402,269 @@ def test_bridge_readback_off():
         with record_callbacks() as cb:
             assert b.run().written == []
         assert cb.overrides == [] and all_overrides(b) == {}
+
+
+# ---- Plan MCT-003 Step 18: the poll and the server start -----------------------------------------------
+# Each poll test gives a short period, or calls poll_once() itself, so no test waits 60 s. Each test
+# stops the poll thread before the vault and the state directory go away.
+
+def bump_mtime(path, seconds=2):
+    """Set the mtime of path to its mtime plus seconds, so the poll sees a change on each file system."""
+    t = os.stat(path).st_mtime_ns + seconds * 1_000_000_000
+    os.utime(path, ns=(t, t))
+
+
+def edit_note_later(path, **values):
+    """Change keys of a note as edit_note() does, with an mtime 2 s after the old mtime. The new text
+    and its mtime come in one rename, so a poll thread never sees the text with another mtime."""
+    from sources import frontmatter as fm
+
+    p = Path(path)
+    t = os.stat(p).st_mtime_ns + 2_000_000_000
+    fd, tmp = tempfile.mkstemp(dir=TEST_HOME)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(fm.update(p.read_text(encoding="utf-8"), set=values))
+    os.utime(tmp, ns=(t, t))
+    os.replace(tmp, p)
+
+
+def weight_override(b, item_id):
+    """Give the value of the `weight` override of item_id in the database of bridge_env() b, or None."""
+    return db_overrides(b, item_id).get("weight", {}).get("value")
+
+
+def poll_started(s, period):
+    """Start the poll of s.srv with period, and wait for its first state. Give the poll thread."""
+    t = s.srv.start_poll(period)
+    assert t is not None and t.is_alive(), "no poll thread"
+    wait_until(lambda: s.srv.poll_last is not None, what="the first poll state")
+    return t
+
+
+# MCT-003 AC52 — the poll period is a fixed constant of 60 seconds
+def test_poll_period():
+    import inspect
+
+    import server
+
+    assert server.POLL_PERIOD_S == 60
+    assert inspect.signature(server.Server.start_poll).parameters["period"].default == 60
+
+
+# MCT-003 AC40 — with a running poll, a `weight` edit in a note gives the override after the next poll,
+# with no sync; the writes of that run start no second run; server_close() stops the poll
+def test_poll_runs_on_change():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        with capture_log():
+            assert b.run().error is False
+        ids = b.ids()
+        syncs, runs = [], []
+
+        def run():
+            runs.append(1)
+            return b.run()
+        with InProcess(sync=lambda: syncs.append(1)) as s:
+            s.srv.bridge = run
+            with capture_log() as log:
+                t = poll_started(s, 0.05)
+                note = b.bridge / "MATH 1ZA3" / "Homework 3.md"
+                edit_note_later(note, weight=7)
+                wait_until(lambda: weight_override(b, ids["h1"]) == 7, what="the override from the poll")
+                time.sleep(0.4)  # some more poll periods with no change
+            assert t.is_alive()
+        assert not t.is_alive(), "server_close() did not stop the poll"
+        assert syncs == [] and runs == [1], (syncs, runs)
+        assert db_overrides(b, ids["h1"])["weight"]["origin"] == "zennotes"
+        assert len(log_lines(log, OVERRIDE_LINE)) == 1, log.text()
+
+
+# MCT-003 AC52 — with no change, a poll does exactly one _lstat() call for each entry, reads no note
+# and starts no run; a changed mtime, an added file and a removed file each start one run; the writes
+# of a run after a sync start no poll run
+def test_poll_no_change_no_read():
+    import server
+    from sources import zennotes as zn
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        with capture_log():
+            assert b.run().error is False
+        runs = []
+
+        def run():
+            runs.append(1)
+            return b.run()
+        with InProcess() as s:
+            s.srv.bridge = run
+            t = poll_started(s, 3600)  # the thread does no poll in the test; the test calls poll_once()
+            entries = sorted(p.name for p in b.bridge.rglob("*"))
+            stats, reads = [], []
+            real_lstat, real_read = zn._lstat, zn.read_note
+
+            def lstat(dir_fd, name):
+                stats.append(name)
+                return real_lstat(dir_fd, name)
+
+            def read_note(*a, **kw):
+                reads.append(a[1])
+                return real_read(*a, **kw)
+            with replace_attr(zn, "_lstat", lstat), replace_attr(zn, "read_note", read_note), \
+                    capture_log() as log:
+                assert s.srv.poll_once() is False
+                assert sorted(stats) == entries and len(stats) > 5, (stats, entries)
+                assert reads == [] and runs == [], (reads, runs)
+                # A changed mtime only: one run, and the next poll starts none.
+                note = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+                before = note.read_bytes()
+                bump_mtime(note)
+                assert s.srv.poll_once() is True and runs == [1] and reads, (runs, reads)
+                assert note.read_bytes() == before
+                reads.clear()
+                assert s.srv.poll_once() is False and runs == [1] and reads == []
+                # An added file, then a removed file.
+                plain = b.bridge / "MATH 1ZA3" / "Plain.md"
+                plain.write_text("plain text\n", encoding="utf-8")
+                assert s.srv.poll_once() is True and runs == [1, 1]
+                assert s.srv.poll_once() is False and runs == [1, 1]
+                plain.unlink()
+                assert s.srv.poll_once() is True and runs == [1, 1, 1]
+                assert s.srv.poll_once() is False and runs == [1, 1, 1]
+                # A run after a sync writes a new note; the poll records it, so it starts no run.
+                b.ingest("avenue", BR_ITEMS + [{"source_id": "n1", "course": BR_COURSE, "title": "Quiz 9"}])
+                fd = server.take_lock(s.srv.lock_path)
+                assert fd is not None
+                try:
+                    s.srv.locked_bridge()
+                finally:
+                    server.release_lock(fd)
+                assert (b.bridge / "MATH 1ZA3" / "Quiz 9.md").is_file() and len(runs) == 4
+                reads.clear()
+                assert s.srv.poll_once() is False and len(runs) == 4 and reads == []
+            assert "zennotes: poll" not in log.text(), log.text()
+        assert not t.is_alive()
+
+
+# MCT-003 AC46, AC47 poll part — while another holder has sync.lock, a poll with a change starts no
+# run and keeps its old state; the next poll with a free lock starts the run, and the run holds the lock
+def test_poll_lock_held():
+    import server
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        with capture_log():
+            assert b.run().error is False
+        ids = b.ids()
+        with InProcess() as s:
+            lock, frees, polls = s.srv.lock_path, [], []
+
+            def run():
+                frees.append(lock_free(lock))
+                return b.run()
+            s.srv.bridge = run
+            real_once = s.srv.poll_once
+
+            def once():
+                polls.append(real_once())
+                return polls[-1]
+            with replace_attr(s.srv, "poll_once", once), capture_log():
+                fd = server.take_lock(lock)
+                assert fd is not None
+                try:
+                    t = poll_started(s, 0.05)
+                    note = b.bridge / "MATH 1ZA3" / "Homework 3.md"
+                    edit_note_later(note, weight=7)
+                    n = len(polls)
+                    wait_until(lambda: len(polls) >= n + 3, what="three polls with the lock held")
+                    assert frees == [] and True not in polls, (frees, polls)
+                    assert weight_override(b, ids["h1"]) is None
+                finally:
+                    server.release_lock(fd)
+                wait_until(lambda: weight_override(b, ids["h1"]) == 7, what="the run after the lock is free")
+                s.srv.stop_poll()
+            assert not t.is_alive()
+            assert frees == [False] and polls.count(True) == 1, (frees, polls)
+
+
+# MCT-003 AC118, risk R16 — a run from the poll that raises one time gives one log line with the
+# exception type only; the poll thread continues, and the next period with a change runs again; a
+# poll scan that raises one time does not stop the thread
+def test_poll_survives_exception():
+    from sources import zennotes as zn
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        with capture_log():
+            assert b.run().error is False
+        ids = b.ids()
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("fake-secret weight 7")
+            return b.run()
+        note = b.bridge / "MATH 1ZA3" / "Homework 3.md"
+        path = ("MATH 1ZA3", "Homework 3.md")
+        with InProcess() as s:
+            s.srv.bridge = flaky
+            with capture_log() as log:
+                t = poll_started(s, 0.05)
+                edit_note_later(note, weight=7)
+                wait_until(lambda: weight_override(b, ids["h1"]) == 7, what="the run after the exception")
+                # The poll records the state after the run.
+                wait_until(lambda: (s.srv.poll_last or {}).get(path) == os.stat(note).st_mtime_ns,
+                           what="the poll state after the run")
+                assert len(calls) == 2 and t.is_alive(), calls
+                fails, real_state = [], zn.poll_state
+
+                def state_once(root):
+                    if not fails:
+                        fails.append(1)
+                        raise OSError(errno.EIO, "fake-secret path")
+                    return real_state(root)
+                with replace_attr(zn, "poll_state", state_once):
+                    wait_until(lambda: fails, what="the poll scan that raises")
+                    edit_note_later(note, weight=9)
+                    wait_until(lambda: weight_override(b, ids["h1"]) == 9, what="the run after the scan error")
+                assert t.is_alive()
+                s.srv.stop_poll()
+            assert not t.is_alive()
+        assert len(calls) == 3, calls
+        failed = log_lines(log, "failed")
+        assert failed == ["zennotes: the run failed: RuntimeError", "zennotes: poll failed: OSError"], failed
+        assert "fake-secret" not in log.text() and "weight 7" not in log.text(), log.text()
+
+
+# MCT-003 AC77 — with no MACTRACK_VAULT, the server start writes exactly one log line about the vault
+# and starts no poll thread; timer syncs and poll periods write no more lines about the vault, and the
+# bridge opens no vault folder and writes no zennotes.json
+def test_server_start_vault_unset_log():
+    from sources import zennotes as zn
+
+    base = Path(tempfile.mkdtemp(prefix="vault-unset-", dir=TEST_HOME))
+    vault = base / "vault"
+    vault.mkdir()
+    opened = []
+
+    def refuse(*a, **kw):
+        opened.append(a)
+        raise AssertionError("the bridge opened a vault")
+    fake = FakeSync()
+    try:
+        with env(MACTRACK_VAULT=None, XDG_STATE_HOME=str(base / "state")), \
+                replace_attr(zn, "open_root", refuse), replace_attr(zn, "poll_state", refuse), \
+                InProcess(sync=fake) as s, capture_log() as log:
+            assert s.srv.start_poll(0.05) is None and s.srv.poll_thread is None
+            timer_ticks(s, period=0.05, count=3)
+            wait_until(lambda: len(fake.calls) >= 3 and lock_free(s.srv.lock_path), what="three timer syncs")
+            time.sleep(0.3)  # some poll periods
+            assert not any(t.name == "zennotes-poll" for t in threading.enumerate())
+        assert log_lines(log, "vault") == ["zennotes: the vault is not set (MACTRACK_VAULT)"], log.text()
+        assert opened == [] and list(vault.iterdir()) == []
+        assert not (base / "state" / "mactrack" / "zennotes.json").exists()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":

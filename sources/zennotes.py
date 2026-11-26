@@ -21,7 +21,8 @@ The scan and the reads (AC52, AC63, AC98-AC101, AC103, plan decision 16): scan()
 folder through folder descriptors, with one _lstat() call for each entry. It skips each symbolic link
 and each folder above MAX_DEPTH, and it stops above MAX_ENTRIES files and folders. read_note() reads
 one note with O_NOFOLLOW and at most MAX_NOTE_BYTES bytes. It skips a hard-linked note and a large
-note before it reads a byte, and it reads again when the note changes during the read.
+note before it reads a byte, and it reads again when the note changes during the read. poll_state()
+gives the path and the mtime of each file from one quiet scan(), for the poll of the server.
 
 The note shapes (AC1-AC9, AC53, AC54, AC56, AC59, AC78-AC82, AC109, plan decisions 12-14):
 item_keys() gives the keys of a task note or an event note, and course_keys() the keys of a course
@@ -355,10 +356,11 @@ def _lstat(dir_fd, name):
     return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
 
 
-def _walk(dir_fd, prefix, level, files, skipped, count, folders=None):
+def _walk(dir_fd, prefix, level, files, skipped, count, folders=None, quiet=False):
     """Add the files below the folder of dir_fd (at `level`, path `prefix`) to files and skipped.
     count is a list with the number of entries that the scan visited. Raise _TooMany above
-    MAX_ENTRIES, before a stat of the entry above the maximum."""
+    MAX_ENTRIES, before a stat of the entry above the maximum. With quiet=True, write no log line."""
+    warn = (lambda *a: None) if quiet else log.warning
     names = []
     with os.scandir(dir_fd) as entries:
         for entry in entries:
@@ -373,34 +375,34 @@ def _walk(dir_fd, prefix, level, files, skipped, count, folders=None):
         except FileNotFoundError:
             continue  # a program removed it after os.scandir
         if stat.S_ISLNK(st.st_mode):
-            log.warning("zennotes: skipped symbolic link %s", show(path))
+            warn("zennotes: skipped symbolic link %s", show(path))
             skipped.append(path)
         elif stat.S_ISDIR(st.st_mode):
             if level + 1 > MAX_DEPTH:
-                log.warning("zennotes: skipped folder %s, above level %d", show(path), MAX_DEPTH)
+                warn("zennotes: skipped folder %s, above level %d", show(path), MAX_DEPTH)
                 skipped.append(path)
                 continue
             try:
                 child = open_dir(dir_fd, name)
             except (OSError, ValueError) as e:
                 # A program changed the folder to a link or removed it after the stat.
-                log.warning("zennotes: skipped folder %s: %s", show(path), type(e).__name__)
+                warn("zennotes: skipped folder %s: %s", show(path), type(e).__name__)
                 skipped.append(path)
                 continue
             if level == 0 and folders is not None:
                 folders.append(name)
             try:
-                _walk(child, path, level + 1, files, skipped, count)
+                _walk(child, path, level + 1, files, skipped, count, quiet=quiet)
             finally:
                 os.close(child)
         elif stat.S_ISREG(st.st_mode):
             files.append(ScanFile(path, st))
         else:
-            log.warning("zennotes: skipped %s, not a file or a folder", show(path))
+            warn("zennotes: skipped %s, not a file or a folder", show(path))
             skipped.append(path)
 
 
-def scan(root_fd):
+def scan(root_fd, quiet=False):
     """Walk the bridge folder of root_fd (from open_root()) and give a Scan.
 
     The walk uses os.scandir on folder descriptors and open_dir() for each folder, so it never goes
@@ -409,15 +411,38 @@ def scan(root_fd):
     in the bridge folder are at level 0, and a course folder is level 1. A folder above MAX_DEPTH is
     not entered, with one log line (AC100). Above MAX_ENTRIES files and folders that the walk visits,
     the scan stops with one log line and gives error True and no file (AC101). The scan reads no
-    file. The caller keeps root_fd open and closes it."""
+    file. The caller keeps root_fd open and closes it. With quiet=True (the poll of the server), the
+    scan writes no log line, because the poll scans after each period and the run logs the same skips."""
     files, skipped, folders = [], [], []
     try:
-        _walk(root_fd, (), 0, files, skipped, [0], folders)
+        _walk(root_fd, (), 0, files, skipped, [0], folders, quiet)
     except _TooMany:
-        log.error("zennotes: more than %d files and folders in the bridge folder, no note read",
-                  MAX_ENTRIES)
+        if not quiet:
+            log.error("zennotes: more than %d files and folders in the bridge folder, no note read",
+                      MAX_ENTRIES)
         return Scan([], [], True)
     return Scan(files, skipped, False, folders)
+
+
+TOO_MANY = "too many"  # the poll state of a bridge folder above MAX_ENTRIES files and folders
+
+
+def poll_state(root):
+    """Give the poll state of the bridge folder of root (the Config of config()), for the poll of
+    the server (AC52, plan decision 17): a dict of the relative path (a tuple) and st_mtime_ns of
+    each file that scan() gives, or TOO_MANY above MAX_ENTRIES files and folders.
+
+    The state comes from one quiet scan(), so it has exactly one _lstat() call for each entry, and
+    it reads no note. Two states are equal when no mtime changed and no file was added or removed.
+    open_root() makes an absent bridge folder, as a run does."""
+    fd = open_root(root.vault, root.folder)
+    try:
+        found = scan(fd, quiet=True)
+    finally:
+        os.close(fd)
+    if found.error:
+        return TOO_MANY
+    return {f.path: f.st.st_mtime_ns for f in found.files}
 
 
 def _read_max(fd):
