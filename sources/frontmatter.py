@@ -144,6 +144,14 @@ def read(text):
     return _fields(lines, strict=True), fenced
 
 
+def read_loose(text):
+    """Give the fields of a note text as zn reads them, with no error: the reader skips each line
+    that the flat reader cannot read (AC71). The run uses it only to find the `mactrack_id` of a
+    note that it skips."""
+    lines = split(text)[0]
+    return {} if lines is None else _fields(lines, strict=False)
+
+
 def has_task_tag(fields):
     """True when a `tags` item is `task` after one leading `#` goes and the item is lower case."""
     return any((t[1:] if t.startswith("#") else t).lower() == TASK_TAG for t in fields.get("tags", []))

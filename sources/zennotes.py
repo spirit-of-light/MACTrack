@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 
 from . import HOSTS, store
 from .frontmatter import (SPACES, FrontmatterError, clean, first, has_page_type, has_task_tag, read,
-                          split, update)
+                          read_loose, split, update)
 
 DEFAULT_FOLDER = "MACTrack"
 NAME_CHARS = 100  # the maximum number of characters of a file name (AC62)
@@ -352,13 +352,16 @@ class ScanFile(namedtuple("ScanFile", "path st")):
         return self.path[-1]
 
 
-class Scan(namedtuple("Scan", "files skipped error folders", defaults=((),))):
+class Scan(namedtuple("Scan", "files skipped error folders dirs", defaults=((), ()))):
     """The result of scan(). files is the list of ScanFile in sort order. skipped is the list of the
     paths (tuples of components) of the entries that scan() did not use: a symbolic link, a folder
     above MAX_DEPTH, a folder that it could not open, and an entry that is not a file or a folder.
     error is True above MAX_ENTRIES files and folders; then files and skipped are empty (AC101).
     folders is the list of the names of the folders directly below the bridge folder that the scan
-    entered, also an empty folder (spec F5)."""
+    entered, also an empty folder (spec F5). dirs is the list of the skipped paths that can be a
+    folder, so a note can be in them: a folder above MAX_DEPTH, a folder that scan() could not open,
+    and a symbolic link whose name does not end with `.md` (scan() does not follow a link to find
+    its target)."""
 
 
 class _TooMany(Exception):
@@ -377,11 +380,13 @@ def _lstat(dir_fd, name):
     return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
 
 
-def _walk(dir_fd, prefix, level, files, skipped, count, folders=None, quiet=False):
-    """Add the files below the folder of dir_fd (at `level`, path `prefix`) to files and skipped.
+def _walk(dir_fd, prefix, level, files, skipped, count, folders=None, quiet=False, dirs=None):
+    """Add the files below the folder of dir_fd (at `level`, path `prefix`) to files and skipped,
+    and the skipped paths that can be a folder to dirs (Scan).
     count is a list with the number of entries that the scan visited. Raise _TooMany above
     MAX_ENTRIES, before a stat of the entry above the maximum. With quiet=True, write no log line."""
     warn = (lambda *a: None) if quiet else log.warning
+    dirs = [] if dirs is None else dirs
     names = []
     with os.scandir(dir_fd) as entries:
         for entry in entries:
@@ -398,10 +403,13 @@ def _walk(dir_fd, prefix, level, files, skipped, count, folders=None, quiet=Fals
         if stat.S_ISLNK(st.st_mode):
             warn("zennotes: skipped symbolic link %s", show(path))
             skipped.append(path)
+            if not name.endswith(".md"):
+                dirs.append(path)
         elif stat.S_ISDIR(st.st_mode):
             if level + 1 > MAX_DEPTH:
                 warn("zennotes: skipped folder %s, above level %d", show(path), MAX_DEPTH)
                 skipped.append(path)
+                dirs.append(path)
                 continue
             try:
                 child = open_dir(dir_fd, name)
@@ -409,11 +417,12 @@ def _walk(dir_fd, prefix, level, files, skipped, count, folders=None, quiet=Fals
                 # A program changed the folder to a link or removed it after the stat.
                 warn("zennotes: skipped folder %s: %s", show(path), type(e).__name__)
                 skipped.append(path)
+                dirs.append(path)
                 continue
             if level == 0 and folders is not None:
                 folders.append(name)
             try:
-                _walk(child, path, level + 1, files, skipped, count, quiet=quiet)
+                _walk(child, path, level + 1, files, skipped, count, quiet=quiet, dirs=dirs)
             finally:
                 os.close(child)
         elif stat.S_ISREG(st.st_mode):
@@ -434,15 +443,15 @@ def scan(root_fd, quiet=False):
     the scan stops with one log line and gives error True and no file (AC101). The scan reads no
     file. The caller keeps root_fd open and closes it. With quiet=True (the poll of the server), the
     scan writes no log line, because the poll scans after each period and the run logs the same skips."""
-    files, skipped, folders = [], [], []
+    files, skipped, folders, dirs = [], [], [], []
     try:
-        _walk(root_fd, (), 0, files, skipped, [0], folders, quiet)
+        _walk(root_fd, (), 0, files, skipped, [0], folders, quiet, dirs)
     except _TooMany:
         if not quiet:
             log.error("zennotes: more than %d files and folders in the bridge folder, no note read",
                       MAX_ENTRIES)
         return Scan([], [], True)
-    return Scan(files, skipped, False, folders)
+    return Scan(files, skipped, False, folders, dirs)
 
 
 TOO_MANY = "too many"  # the poll state of a bridge folder above MAX_ENTRIES files and folders
@@ -1485,11 +1494,13 @@ def _agrees(key, fields, item):
     return _same(read_number(value), _mt_value(item, key))
 
 
-def _read_notes(dirs, found, skipped):
+def _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids):
     """Read each `.md` file of the scan. Give the list of notes: dicts with `path`, `text`,
     `fields`, `fenced` (the frontmatter has its end fence) and `st` (the os.fstat result of
     read_note()). A note that read_note() skips, or whose frontmatter the reader cannot read (AC71),
-    goes into skipped with one log line."""
+    goes into skipped with one log line. A folder that the run cannot open also goes into
+    skipped_dirs. For a note of AC71, skipped_ids gets its `mactrack_id` from read_loose(), so its
+    item keeps the note also with no snapshot record (AC105)."""
     notes = []
     for f in found.files:
         if not f.name.endswith(".md"):
@@ -1499,6 +1510,7 @@ def _read_notes(dirs, found, skipped):
         except (OSError, ValueError) as e:
             log.warning("zennotes: skipped folder %s: %s", show(f.path[:-1]), type(e).__name__)
             skipped.add(f.path[:-1])
+            skipped_dirs.add(f.path[:-1])
             continue
         note = read_note(fd, f.name, f.path)
         if note is None:
@@ -1509,6 +1521,9 @@ def _read_notes(dirs, found, skipped):
         except FrontmatterError:
             log.warning("zennotes: skipped note %s, frontmatter that the reader cannot read", show(f.path))
             skipped.add(f.path)
+            mid = first(read_loose(note.text).get("mactrack_id", []))
+            if mid:
+                skipped_ids.append(mid)
             continue
         notes.append({"path": f.path, "text": note.text, "fields": fields, "fenced": fenced, "st": note.st})
     return notes
@@ -1644,8 +1659,8 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
     items, courses = got
     foreign = state == "foreign"
     records = snap["items"]
-    skipped = set(found.skipped)
-    notes = _read_notes(dirs, found, skipped)
+    skipped, skipped_dirs, skipped_ids = set(found.skipped), set(found.dirs), []
+    notes = _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids)
     folder_of = _course_folders(found.folders, skipped, course_key)
 
     # The identity of each note (plan decision 5).
@@ -1731,10 +1746,11 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
         owner = {item_id: oldest(groups[item_id]) for item_id in sorted(groups)}
         gone = [oldest(lost[mid]) for mid in sorted(lost)]
         # An item whose note the run skipped keeps its note and its record: the run makes no second
-        # note (AC105). kept has the items whose snapshot path the run skipped. hidden has the items
-        # whose snapshot path the scan did not find while the run skipped an entry: the user can have
-        # moved the note into a skipped folder (AC100) or to a skipped name, so a new note can be a
-        # second note. An item of kept or hidden whose note the run found at another path is updated
+        # note (AC105). kept has the items whose snapshot path the run skipped, and the items of the
+        # `mactrack_id` of a skipped note of AC71. hidden has the items whose snapshot path the scan
+        # did not find while the run skipped a folder: the user can have moved the note into a
+        # skipped folder (AC100), so a new note can be a second note. A skipped file at another path
+        # does not hide a note, so the run makes a deleted note again (AC124). An item of kept or hidden whose note the run found at another path is updated
         # at that path (AC13); for example, a course folder that became a link after a move (AC63).
         kept, hidden = set(), set()
         files = {f.path for f in found.files}
@@ -1746,8 +1762,12 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
                     continue
                 if _under(path, skipped):
                     kept.add(it["id"])
-                elif skipped and path not in files:
+                elif skipped_dirs and path not in files:
                     hidden.add(it["id"])
+        for mid in skipped_ids:
+            it = item_of(mid)
+            if it is not None:
+                kept.add(it["id"])
         return item_of, owner, gone, kept, hidden
 
     item_of, owner, gone, kept, hidden = match(items, False)

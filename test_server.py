@@ -11869,6 +11869,43 @@ def test_bridge_save_during_run():
         assert note_fields(folder / "Own quiz.md")["mactrack_missing"] == ["true"]
 
 
+# MCT-003 review fix 6 (AC105, AC124) — a skipped file does not stop the remake of a deleted note of a
+# site item; only a skipped folder can hold a moved note. A note with frontmatter that the reader
+# cannot read (AC71) keeps its item also with no snapshot record: no second note `<title> (2).md`
+def test_bridge_skipped_file_no_hide():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:2])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        (folder / "Quiz 1.md").unlink()
+        # Skipped files at other paths: a hard-linked note, a link to a file and a FIFO.
+        other = user_note(folder / "Other.md", "---\ntitle: fake-other\n---\n")
+        os.link(other, b.base / "twin.md")
+        os.symlink(other, folder / "Link.md")
+        os.mkfifo(folder / "Pipe.md")
+        with capture_log() as log:
+            assert b.run().error is False
+        assert "MATH 1ZA3/Quiz 1.md" in md_files(b.bridge), md_files(b.bridge)
+        assert note_fields(folder / "Quiz 1.md")["mactrack_id"] == [str(b.ids()["q1"])]
+        assert log_lines(log, "skipped entry") == [], log.text()
+    for change in ("absent", "no record"):
+        with bridge_env() as b:
+            b.ingest("avenue", BR_ITEMS[:2])
+            assert b.run().error is False
+            note = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+            note.write_bytes(note.read_bytes().replace(b"---\n", b"---\nplan:\n  week: 1\n", 1))
+            data = note.read_bytes()
+            if change == "absent":
+                b.snapshot.unlink()
+            else:
+                b.snapshot.write_text(json.dumps(dict(b.snap(), items={})))
+            for _ in range(2):
+                with capture_log():
+                    assert b.run().error is False, change
+                assert note.read_bytes() == data, change
+                assert len([p for p in md_files(b.bridge) if "Quiz 1" in p]) == 1, (change, md_files(b.bridge))
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
