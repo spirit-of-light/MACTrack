@@ -616,6 +616,18 @@ def run_bridge(db, accept=False):
     )
 
 
+def bridge_error(run):
+    """Call run(), a bridge run (the caller holds sync.lock, AC47), and give True when the run had an
+    error. An exception from the run goes to the log with its type only, because its text can
+    contain a secret or a note value (AC41). A run that did nothing (no vault) is no error."""
+    try:
+        result = run()
+    except Exception as e:
+        sources.zennotes.log.error("zennotes: the run failed: %s", type(e).__name__)
+        return True
+    return result is not None and bool(result.error)
+
+
 def ensure_token(path):
     """Write a random token unless the file holds one already; return the token."""
     try:
@@ -807,10 +819,14 @@ class Server(ThreadingHTTPServer):
 
     def locked_sync(self, fd):
         try:
-            self.sync()
-        except Exception as e:
-            # Only the type of the error goes to the log, because its text can contain a secret (AC12).
-            log.error("sync failed: %s", type(e).__name__)
+            try:
+                self.sync()
+            except Exception as e:
+                # Only the type of the error goes to the log, because its text can contain a secret (AC12).
+                log.error("sync failed: %s", type(e).__name__)
+            # The bridge runs after each sync, also after a sync that failed, and before the lock is
+            # released (MCT-003 AC38, AC47, AC48). A bridge error goes only to the log (AC49).
+            bridge_error(self.bridge)
         finally:
             release_lock(fd)
 
@@ -853,27 +869,35 @@ def make_server(addr=ADDR, db=HERE / "tracker.db", token=HERE / "token.txt", fro
     """Create the schema and token, return an unstarted server with no timer. Tests pass port 0 and temp paths.
 
     session and lock None give session.json and sync.lock in the state directory. srv.sync is the sync
-    that the timer and POST /api/sync start; tests replace it."""
+    that the timer and POST /api/sync start; tests replace it. srv.bridge is the bridge run after
+    each sync (MCT-003 AC38)."""
     create_schema(db)
     srv = Server(addr, Handler)
     srv.db, srv.token, srv.frontend = str(db), ensure_token(token), frontend
     srv.session_path = str(session) if session else sources.store.session_path()
     srv.lock_path = str(lock) if lock else sources.store.lock_path()
     srv.sync = lambda: run_sync(srv.db, session_path=srv.session_path)
+    srv.bridge = lambda: run_bridge(srv.db)
     return srv
 
 
 def sync_once(db):
     """Do one sync into db with no server (spec MCT-001 AC50). Print one `<source>: <status>` line for
     each source (AC51), and give 0 only when all sources are `ok`, else 1 (AC52). When another sync
-    holds the lock, do not sync: print `sync already running` and give 1 (AC54)."""
+    holds the lock, do not sync: print `sync already running` and give 1 (AC54).
+
+    After the sync, also after a sync that failed, the bridge runs before the lock is released
+    (MCT-003 AC38, AC47, AC48). A bridge error does not change the exit status (AC49)."""
     fd = take_lock()
     if fd is None:
         print("sync already running")
         return 1
     try:
         create_schema(db)
-        statuses = run_sync(db)
+        try:
+            statuses = run_sync(db)
+        finally:
+            bridge_error(lambda: run_bridge(db))
     finally:
         release_lock(fd)
     # Only the source name and its status go to the output: no message, URL or cookie value (AC51).
@@ -882,13 +906,44 @@ def sync_once(db):
     return 0 if all(statuses.get(s) == "ok" for s in sources.sync.SOURCES) else 1
 
 
+def bridge_once(db):
+    """Do one bridge run into the vault with no sync and no server (MCT-003 AC39, AC44), and give the
+    exit status: 0 for a run with no error, else 1. With no MACTRACK_VAULT, write exactly one log
+    line, open no file and give 1 (AC43, plan ambiguity A2). When another holder has sync.lock, print
+    `sync already running`, write no note and give 1 (AC45)."""
+    if sources.zennotes.config()[1] == sources.zennotes.NO_VAULT:
+        sources.zennotes.log.warning("zennotes: %s", sources.zennotes.NO_VAULT)
+        return 1
+    fd = take_lock()
+    if fd is None:
+        print("sync already running")
+        return 1
+    try:
+        create_schema(db)
+        result = []
+
+        def run():
+            result.append(run_bridge(db))
+            return result[-1]
+        # A run that gives None did nothing, because the vault value went away: this is an error.
+        return 1 if bridge_error(run) or result[-1] is None else 0
+    finally:
+        release_lock(fd)
+
+
 def main(argv=None, db=HERE / "tracker.db"):
-    """Run the server, or with --sync do one sync and give the exit status. Tests give a temporary db."""
+    """Run the server, or with --sync do one sync, or with --zennotes do one bridge run, and give the
+    exit status. Tests give a temporary db."""
     p = argparse.ArgumentParser(prog="server.py", description="MACTrack local server.")
-    p.add_argument("--sync", action="store_true", help="sync every source once, then exit (no server)")
+    once = p.add_mutually_exclusive_group()
+    once.add_argument("--sync", action="store_true", help="sync every source once, then exit (no server)")
+    once.add_argument("--zennotes", action="store_true",
+                      help="update the ZenNotes vault once, with no sync, then exit (no server)")
     args = p.parse_args(argv)
     if args.sync:
         return sync_once(db)
+    if args.zennotes:
+        return bridge_once(db)
     srv = make_server(db=db, frontend=os.environ.get("MACTRACK_FRONTEND", FRONTEND))
     srv.start_timer()  # the server listens now: a sync at once, then every SYNC_PERIOD_MIN minutes (AC46)
     srv.serve_forever()

@@ -9586,6 +9586,308 @@ def test_bridge_entry_limit_run():
         assert len(log.records) == 1 and "5000" in log.text(), log.text()
 
 
+# ---- Plan MCT-003 Step 12: the run after each sync, and server.py --zennotes ----------------------
+
+def cli_bridge(argv, db, sync=no_sync):
+    """Call cli(argv, db, sync). An argparse SystemExit (for example an unknown flag) becomes an
+    AssertionError, because the runner catches Exception only. Give (exit status, standard output)."""
+    try:
+        return cli(argv, db, sync)
+    except SystemExit as e:
+        raise AssertionError(f"server.main({argv}) raised SystemExit({e.code})") from None
+
+
+class fake_bridge:
+    """A replacement for server.run_bridge while the block runs. It records the db argument of each
+    call in self.calls and, when lock is given, lock_free(lock) at the time of the call in self.free.
+    Then it gives result(), or raises when result() raises. self.called is set after each call."""
+
+    def __init__(self, lock=None, result=lambda: None, before=None):
+        self.lock, self.result, self.before = lock, result, before
+        self.calls, self.free, self.called = [], [], threading.Event()
+
+    def __enter__(self):
+        import server
+
+        def run(db, accept=False):
+            self.calls.append(str(db))
+            if self.lock is not None:
+                self.free.append(lock_free(self.lock))
+            if self.before is not None:
+                self.before()
+            try:
+                return self.result()
+            finally:
+                self.called.set()
+        self.replace = replace_attr(server, "run_bridge", run)
+        self.replace.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.replace.__exit__(*exc)
+
+
+def error_result():
+    from sources import zennotes as zn
+
+    result = zn.Result()
+    result.error = True
+    return result
+
+
+def ok_status_sync(statuses=None):
+    """A replacement for server.run_sync that stores a status-only row for each source in db."""
+    import server
+
+    statuses = dict(statuses or ALL_OK)
+
+    def run(db, *a, **kw):
+        for source, status in statuses.items():
+            server.ingest(str(db), {"source": source, "status": status, "items": []})
+        return dict(statuses)
+    return run
+
+
+def db_statuses(db):
+    c = sqlite3.connect(db)
+    try:
+        return dict(c.execute("SELECT source, status FROM status"))
+    finally:
+        c.close()
+
+
+# MCT-003 AC38 timer and POST /api/sync part, AC47 — the bridge runs after the sync, while the sync
+# still holds sync.lock, and the lock is free after the run
+def test_bridge_after_sync_holds_lock():
+    fake = FakeSync()
+    with InProcess(sync=fake) as s:
+        order = []
+        with fake_bridge(s.srv.lock_path, before=lambda: order.append(fake.done.is_set())) as br:
+            assert post_sync(s)[0] == 202
+            assert br.called.wait(5), "no bridge run after POST /api/sync"
+            wait_until(lambda: lock_free(s.srv.lock_path), what="the release of the sync lock")
+            assert br.calls == [str(s.db)] and br.free == [False] and order == [True], (br.calls, br.free, order)
+            br.called.clear()
+            assert timer_ticks(s, period=60, count=1) == [True]
+            assert br.called.wait(5), "no bridge run after a timer sync"
+            wait_until(lambda: lock_free(s.srv.lock_path), what="the release of the sync lock")
+            assert len(fake.calls) == 2 and br.free == [False, False] and order == [True, True], (br.free, order)
+
+
+# MCT-003 AC38 CLI part, AC47 — server.py --sync runs the bridge after the sync and before it releases
+# sync.lock; the real run writes the notes
+def test_cli_sync_runs_bridge():
+    with local_zone("EST5"), bridge_env() as b:
+        lock = str(b.base / "state" / "mactrack" / "sync.lock")
+        synced, calls = [], []
+        with fake_bridge(lock, before=lambda: synced.append(len(calls))) as br:
+            code, out = cli_bridge(["--sync"], b.db, fake_sync(ALL_OK, calls))
+        assert (code, lines(out)) == (0, ALL_OK_LINES), (code, out)
+        assert br.calls == [str(b.db)] and br.free == [False] and synced == [1], (br.calls, br.free, synced)
+        assert lock_free(lock), "the lock was not free after the run"
+        # The real run: the notes come from the database.
+        b.ingest("avenue", BR_ITEMS[:2])
+        with capture_log():
+            assert cli_bridge(["--sync"], b.db, fake_sync(ALL_OK))[0] == 0
+        assert md_files(b.bridge) == ["MATH 1ZA3/Assignment 1.md", "MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"], \
+            md_files(b.bridge)
+        assert b.snapshot.is_file() and lock_free(lock)
+
+
+# MCT-003 AC48 — after a sync with the status `error` or `login needed`, and after a sync that
+# raised, the run writes the notes from the data in the database
+def test_bridge_after_failed_sync():
+    for statuses in ({"avenue": "error", "crowdmark": "ok", "childsmath": "ok"},
+                     {"avenue": "ok", "crowdmark": "login needed", "childsmath": "error"}):
+        with local_zone("EST5"), bridge_env() as b:
+            b.ingest("avenue", BR_ITEMS[:1])
+            with capture_log():
+                code, out = cli_bridge(["--sync"], b.db, fake_sync(statuses))
+            assert code == 1 and "ok" in out, (code, out)
+            assert md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"], (statuses, md_files(b.bridge))
+
+    def raises(*a, **kw):
+        raise RuntimeError("fake sync failure")
+    # server.py --sync: the exception goes on after the run, and the lock is free.
+    with local_zone("EST5"), bridge_env() as b:
+        lock = str(b.base / "state" / "mactrack" / "sync.lock")
+        b.ingest("avenue", BR_ITEMS[:1])
+        try:
+            with capture_log():
+                cli_bridge(["--sync"], b.db, raises)
+            raise AssertionError("the sync error was lost")
+        except RuntimeError as e:
+            assert "fake sync failure" in str(e), e
+        assert md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"], md_files(b.bridge)
+        assert lock_free(lock)
+    # The timer and POST /api/sync: a sync that raises.
+    with local_zone("EST5"), bridge_env() as b:
+        def sync():
+            raises()
+        with InProcess(sync=sync) as s, capture_log() as log:
+            import server
+
+            server.ingest(str(s.db), {"source": "avenue", "status": "ok", "items": BR_ITEMS[:1]})
+            assert post_sync(s)[0] == 202
+            wait_until(lambda: md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"],
+                       what="the notes after a failed sync")
+            wait_until(lambda: lock_free(s.srv.lock_path), what="the release of the sync lock")
+        assert log_lines(log, "sync failed: RuntimeError"), log.text()
+
+
+# MCT-003 AC49 — a run with an error does not change the sync status `ok` or the exit status 0 of
+# server.py --sync; the error goes only to the log
+def test_bridge_error_keeps_sync_ok():
+    def raises():
+        raise RuntimeError("fake bridge failure")
+    for result in (error_result, raises):
+        with bridge_env() as b:
+            with fake_bridge(result=result) as br, capture_log():
+                code, out = cli_bridge(["--sync"], b.db, ok_status_sync())
+            assert (code, lines(out)) == (0, ALL_OK_LINES), (code, out)
+            assert br.calls == [str(b.db)] and db_statuses(b.db) == ALL_OK, db_statuses(b.db)
+    # The real run with a bad bridge folder value.
+    with bridge_env(folder="../outside") as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        with capture_log() as log:
+            code, out = cli_bridge(["--sync"], b.db, ok_status_sync())
+        assert (code, lines(out)) == (0, ALL_OK_LINES), (code, out)
+        assert db_statuses(b.db) == ALL_OK and len(log.records) == 1, log.text()
+    # The timer and POST /api/sync.
+    with fake_bridge(result=raises) as br, capture_log() as log:
+        fake = FakeSync()
+        with InProcess(sync=fake) as s:
+            fake.db = s.db
+            assert post_sync(s)[0] == 202
+            assert br.called.wait(5)
+            wait_until(lambda: lock_free(s.srv.lock_path), what="the release of the sync lock")
+            assert {k: v["status"] for k, v in get_status(s).items()} == ALL_OK, get_status(s)
+    assert log_lines(log, "RuntimeError") and "fake bridge failure" not in log.text(), log.text()
+
+
+# MCT-003 AC41 — a run with an error writes no token value and no cookie value into the log
+def test_bridge_error_log_safe():
+    secret = "access_token=fake-t1 session=fake-c1 cookie fake-c2"
+
+    def fail(args):
+        raise OSError(5, secret)
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:2])
+        with capture_log() as log, record_calls("replace", fail=fail):
+            code, out = cli_bridge(["--zennotes"], b.db)
+        assert (code, out) == (1, ""), (code, out)
+        assert log.records, "the write error was not logged"
+        assert "fake-" not in log.text() and "token" not in log.text(), log.text()
+
+        def raises():
+            raise ValueError(secret)
+        for argv, sync in ((["--zennotes"], no_sync), (["--sync"], ok_status_sync())):
+            with fake_bridge(result=raises), capture_log() as log:
+                cli_bridge(argv, b.db, sync)
+            assert log_lines(log, "ValueError"), (argv, log.text())
+            assert "fake-" not in log.text() and "token" not in log.text(), (argv, log.text())
+
+
+# MCT-003 AC39, AC44, AC101 exit-status part — server.py --zennotes does one run and no sync, and
+# gives 0 for a run with no error, and 1 for a write error or more than 5000 entries
+def test_cli_zennotes_run():
+    import server
+    from sources import zennotes as zn
+
+    real = server.run_bridge
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:2])
+        with fake_bridge(result=lambda: real(b.db)) as br, capture_log():
+            assert cli_bridge(["--zennotes"], b.db) == (0, "")
+        assert br.calls == [str(b.db)]
+        assert md_files(b.bridge) == ["MATH 1ZA3/Assignment 1.md", "MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"]
+        assert set(db_statuses(b.db)) == {"avenue"}, "the run made a sync"
+        with capture_log():
+            assert cli_bridge(["--zennotes"], b.db) == (0, "")  # a run with no change
+
+        def fail(args):
+            raise OSError(5, "fake write error")
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=11), BR_ITEMS[1]])
+        with capture_log(), record_calls("replace", fail=fail):
+            assert cli_bridge(["--zennotes"], b.db)[0] == 1
+        with capture_log():
+            assert cli_bridge(["--zennotes"], b.db) == (0, "")
+        assert note_fields(b.bridge / "MATH 1ZA3" / "Quiz 1.md")["weight"] == ["11"]
+
+        extra = b.bridge / "extra"
+        extra.mkdir()
+        count = sum(1 for _ in b.bridge.rglob("*"))
+        for n in range(zn.MAX_ENTRIES + 1 - count):
+            (extra / f"n{n:04d}.txt").write_bytes(b"")
+        with capture_log() as log:
+            assert cli_bridge(["--zennotes"], b.db)[0] == 1
+        assert "5000" in log.text(), log.text()
+
+
+# MCT-003 AC43 — with no MACTRACK_VAULT, server.py --zennotes writes exactly one log line, opens no
+# file, makes no zennotes.json and gives 1
+def test_cli_zennotes_no_vault():
+    d = Path(tempfile.mkdtemp(dir=TEST_HOME))
+    try:
+        with env(MACTRACK_VAULT=None, XDG_STATE_HOME=str(d / "state")), capture_log() as log, \
+                record_calls("open") as opens, record_calls("mkdir") as mkdirs, record_calls("scandir") as scans:
+            code, out = cli_bridge(["--zennotes"], d / "tracker.db")
+        assert (code, out) == (1, ""), (code, out)
+        assert len(log.records) == 1 and "MACTRACK_VAULT" in log.text(), log.text()
+        assert opens.calls == [] and mkdirs.calls == [] and scans.calls == [], (opens.calls, mkdirs.calls)
+        assert sorted(os.listdir(d)) == [], os.listdir(d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # Another process: the copy of server.py gets no MACTRACK_VAULT.
+    d, env_ = cli_copy()
+    try:
+        assert "MACTRACK_VAULT" not in env_
+        p = subprocess.run([sys.executable, "server.py", "--zennotes"], cwd=d, env=env_, capture_output=True,
+                           text=True, timeout=30)
+        assert (p.returncode, p.stdout) == (1, ""), (p.returncode, p.stdout, p.stderr)
+        assert len(p.stderr.splitlines()) == 1 and "MACTRACK_VAULT" in p.stderr, p.stderr
+        assert not (d / "state" / "mactrack" / "zennotes.json").exists() and not (d / "tracker.db").exists()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# MCT-003 AC45 — when another holder has sync.lock, server.py --zennotes prints `sync already
+# running`, writes no note and gives 1
+def test_cli_zennotes_lock_held():
+    import server
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        fd = held_lock(b.base / "state")
+        try:
+            with fake_bridge() as br:
+                code, out = cli_bridge(["--zennotes"], b.db)
+        finally:
+            server.release_lock(fd)
+        assert (code, out) == (1, "sync already running\n"), (code, out)
+        assert br.calls == [] and not b.bridge.exists() and not b.snapshot.exists()
+        with capture_log():
+            assert cli_bridge(["--zennotes"], b.db) == (0, "")  # after the release, the run starts
+        assert md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"]
+
+
+# MCT-003 AC47 CLI part — server.py --zennotes holds sync.lock during the run, and releases it after
+# the run, also after an exception
+def test_cli_zennotes_holds_lock():
+    from sources import zennotes as zn
+
+    def raises():
+        raise RuntimeError("fake bridge failure")
+    with bridge_env() as b:
+        lock = str(b.base / "state" / "mactrack" / "sync.lock")
+        # A run that gives None did nothing (the vault went away after the check): the status is 1.
+        for result, status in ((zn.Result, 0), (error_result, 1), (raises, 1), (lambda: None, 1)):
+            with fake_bridge(lock, result=result) as br, capture_log() as log:
+                assert cli_bridge(["--zennotes"], b.db) == (status, ""), result
+            assert br.calls == [str(b.db)] and br.free == [False] and lock_free(lock), (result, br.free)
+            assert "fake bridge failure" not in log.text(), log.text()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
