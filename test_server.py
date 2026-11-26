@@ -11685,6 +11685,67 @@ def test_server_start_vault_unset_log():
         shutil.rmtree(base, ignore_errors=True)
 
 
+# ---- Review fixes of the bridge (2026-11-26) ------------------------------------------------------------
+
+RETYPE_LINE = "the event note does not show the status"
+
+
+# MCT-003 review fix 1 — a type change does not end a pending edit: a pending `due` becomes a pending
+# `when` (and the reverse), a pending `status` stays in the snapshot with one log line and no value,
+# the number of pending edits stays, and --accept-edits sends them with the origin `zennotes`
+def test_bridge_pending_type_change():
+    x = "2026-12-09T08:00"
+    for back in (False, True):
+        with local_zone("EST5"), bridge_env() as b:
+            tasks = [dict(t, due=BR_D[0]) for t in BR_TASKS[:3]]
+            b.ingest("avenue", tasks)
+            assert b.run().error is False
+            ids = b.ids()
+            for n in (1, 2, 3):
+                edit_note(task_note(b, n), status="done", due=x)
+            with capture_log() as log:
+                assert b.run().error is False
+            assert all_overrides(b) == {} and log_lines(log, PENDING_LINE) == [pending_line(6)], log.text()
+            # The item k1 becomes an event: its kind changes to `midterm`, and it has a due.
+            b.ingest("avenue", [dict(tasks[0], title="Midterm 1")] + tasks[1:])
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().error is False
+            assert cb.overrides == [], cb.overrides
+            assert log_lines(log, PENDING_LINE) == [pending_line(6)], log.text()
+            assert len(log_lines(log, RETYPE_LINE)) == 1 and x not in log.text(), log.text()
+            assert pending_of(b, "k1") == {"status": "done", "when": x}, pending_of(b, "k1")
+            one = note_fields(task_note(b, 1))
+            assert one["page-type"] == ["event"] and one["when"] == [x], one
+            assert "status" not in one and "due" not in one, one
+            # A second run keeps the pending edits, with no new line about the status.
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().written == []
+            assert cb.overrides == [] and log_lines(log, PENDING_LINE) == [pending_line(6)], log.text()
+            assert log_lines(log, RETYPE_LINE) == [], log.text()
+            if back:
+                # The item becomes a task again: the pending `when` becomes a pending `due`, and the
+                # note shows the pending status again.
+                b.ingest("avenue", tasks)
+                with record_callbacks() as cb, capture_log() as log:
+                    assert b.run().error is False
+                assert cb.overrides == [] and log_lines(log, PENDING_LINE) == [pending_line(6)], log.text()
+                assert pending_of(b, "k1") == {"status": "done", "due": x}, pending_of(b, "k1")
+                one = note_fields(task_note(b, 1))
+                assert one["status"] == ["done"] and one["due"] == [x] and "when" not in one, one
+            with capture_log() as log:
+                assert cli_bridge(["--zennotes", "--accept-edits"], b.db) == (0, "")
+            o = all_overrides(b)
+            assert set(o) == {ids["k1"], ids["k2"], ids["k3"]}, o
+            for v in o.values():
+                assert set(v) == {"done", "due"} and v["done"]["value"] is True, v
+                assert v["due"]["value"] == x and v["due"]["origin"] == v["done"]["origin"] == "zennotes", v
+            assert all(pending_of(b, f"k{n}") == {} for n in (1, 2, 3))
+            assert log_lines(log, PENDING_LINE) == [] and len(log_lines(log, OVERRIDE_LINE)) == 6, log.text()
+            with record_callbacks() as cb:
+                b.run()
+            assert cb.overrides == [], cb.overrides
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

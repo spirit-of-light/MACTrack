@@ -1129,9 +1129,9 @@ def vault_edits(fields, item, record, fenced=True, accept=False):
         return override, keys, refused, pending
     repeat = has_repeat(fields)
     for key in EDIT_KEYS:
-        if key not in _shared_keys(is_event(item)):
-            continue
         entry = entries.get(key)
+        if key not in _shared_keys(is_event(item)) and not _held_status(key, entry):
+            continue
         if not isinstance(entry, dict) or "note" not in entry:
             continue
         now = _mt_value(item, key)
@@ -1184,6 +1184,47 @@ def vault_edits(fields, item, record, fenced=True, accept=False):
     return override, keys, refused, pending
 
 
+def _held_status(key, entry):
+    """True when entry is the record entry of a pending `status` edit. Such an edit stays also when
+    the item becomes an event, whose note has no `status` (_retype())."""
+    return key == "status" and isinstance(entry, dict) and "pending" in entry and "note" in entry
+
+
+def _retype(fields, item, record, mid):
+    """Give (fields, moved) for a note whose item changed its type since the record (task to event,
+    or event to task). A type change does not end a pending edit.
+
+    The note still has the keys of the old type. The record entry of `due` becomes the entry of
+    `when` (or the reverse), and the given fields read the old key as the new key. Thus a pending
+    `due` becomes a pending `when`. A pending `status` stays in the record also for an event; the
+    fields give its last note value when the note has no `status`. moved has the note value of each
+    key that the note gets from another key, so the run writes it into the note when it keeps the
+    value. The first run after a change to an event writes one log line, with no value, when the
+    record has a pending `status`. With no type change, the fields and the record do not change."""
+    moved = {}
+    entries = record.get("keys")
+    if not isinstance(entries, dict):
+        return fields, moved
+    event = is_event(item)
+    old = record.get("type")
+    view = dict(fields)
+    if old in ("task", "event") and old != ("event" if event else "task"):
+        src, dst = ("due", "when") if event else ("when", "due")
+        if src in entries and dst not in entries:
+            entries[dst] = entries.pop(src)
+        if src in view and dst not in view:
+            view[dst] = view.pop(src)
+            moved[dst] = _note_value(view, dst)
+        if event and _held_status("status", entries.get("status")):
+            log.warning("zennotes: item %s has a pending status edit; the event note does not show the status", mid)
+    entry = entries.get("status")
+    if _held_status("status", entry) and "status" not in view and entry["note"] is not None:
+        view["status"] = [entry["note"]]
+        if not event:
+            moved["status"] = entry["note"]
+    return view, moved
+
+
 def held_edits(fields, item, record):
     """Give the pending edits that stay in a run with read-back off (AC96, plan ambiguity A9): {key:
     vault value} for each key of the record with a pending edit whose note value did not change. The
@@ -1195,7 +1236,7 @@ def held_edits(fields, item, record):
         return pending
     for key in EDIT_KEYS:
         entry = entries.get(key)
-        if key not in _shared_keys(is_event(item)) or not isinstance(entry, dict):
+        if not isinstance(entry, dict) or (key not in _shared_keys(is_event(item)) and not _held_status(key, entry)):
             continue
         if "pending" not in entry or "note" not in entry or _note_value(fields, key) != entry["note"]:
             continue
@@ -1265,6 +1306,11 @@ def _remember(record, item, path, final, title, pending=None):
         record["keys"] = {}
     for key in list(record["keys"]):
         if key not in keys:
+            # A pending `status` of an event stays (_retype()).
+            if _held_status(key, record["keys"][key]) and (pending is None or key in pending):
+                if pending is not None:
+                    record["keys"][key]["pending"] = pending[key]
+                continue
             del record["keys"][key]
     for key in keys:
         push_mt(record, key, _mt_value(item, key))
@@ -1685,6 +1731,7 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
         rec = records.get(n["mid"]) if n is not None and state == "ok" else None
         if not isinstance(rec, dict):
             continue
+        n["fields"], n["moved"] = _retype(n["fields"], it, rec, n["mid"])
         if not readback:
             # Read-back off (AC96): no edit goes to MACTrack, and no new pending edit starts.
             n["pending"], n["no_readback"] = held_edits(n["fields"], it, rec), True
@@ -1875,6 +1922,9 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
             if key in _shared_keys(is_event(it)) and _keep(key, n, it, rec):
                 set_.pop(key, None)
                 remove = [k for k in remove if k != key]
+                # After a type change, the note gets the kept value under the key of the new type.
+                if n.get("moved", {}).get(key) is not None:
+                    set_[key] = n["moved"][key]
     # An adopted note of the user keeps each shared value that gives the MACTrack value, for
     # example a time range in `when` (plan decision 6).
     if rec is None and n.get("adopted") and not foreign:
