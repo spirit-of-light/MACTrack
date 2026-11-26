@@ -9967,18 +9967,22 @@ def test_bridge_edit_status_done():
         b.ingest("avenue", BR_TASKS)
         assert b.run().error is False
         ids = b.ids()
-        for n, value in enumerate(values, 1):
-            assert note_fields(task_note(b, n))["status"] == ["open"]
-            edit_note(task_note(b, n), status=value)
-        with capture_log() as log:
-            assert b.run().error is False
+        lines = []
+        # Two runs, because one run sends at most 5 vault edits (AC91).
+        for part in (range(1, 6), range(6, 7)):
+            for n in part:
+                assert note_fields(task_note(b, n))["status"] == ["open"]
+                edit_note(task_note(b, n), status=values[n - 1])
+            with capture_log() as log:
+                assert b.run().error is False
+            lines += log_lines(log, OVERRIDE_LINE)
         for n, value in enumerate(values, 1):
             rid = ids[f"k{n}"]
             o = db_overrides(b, rid)
             assert set(o) == {"done"} and o["done"]["value"] is True and o["done"]["origin"] == "zennotes", (value, o)
             assert view_item(b, rid)["done"] is True, value
             assert note_fields(task_note(b, n))["status"] == [value], value
-        assert len(log_lines(log, OVERRIDE_LINE)) == 6, log.text()
+        assert len(lines) == 6, lines
 
 
 # MCT-003 AC117 — the bridge reads `status` in lower case, as zn does: `Done` and `CANCELLED` give
@@ -10938,6 +10942,318 @@ def test_bridge_read_only_note_skipped():
             assert b.run().error is False
         assert note_fields(quiz)["weight"] == ["11"]
         assert note_fields(mine)["mactrack_id"] == [str(next(iter(manual_rows(b))))]
+
+
+PENDING_LINE = "pending edits from the vault"
+ACCEPT = "server.py --zennotes --accept-edits"
+# The dues of the MACTrack changes, and the same dues as the bridge writes them in EST5.
+BR_D = ("2026-12-01T23:59:00-05:00", "2026-12-02T10:00:00-05:00", "2026-12-03T10:00:00-05:00",
+        "2026-12-04T10:00:00-05:00")
+BR_DL = ("2026-12-01T23:59", "2026-12-02T10:00", "2026-12-03T10:00", "2026-12-04T10:00")
+
+
+def pending_of(b, sid):
+    """Give {key: vault value} of the pending edits in the snapshot record of the item sid."""
+    rec = b.snap()["items"][str(b.ids()[sid])]
+    return {k: e["pending"] for k, e in rec["keys"].items() if "pending" in e}
+
+
+def pending_line(count):
+    return f"zennotes: {PENDING_LINE}: {count}; {ACCEPT} sends them"
+
+
+def make_pending(b, count=1, steps=1):
+    """Give the task notes 1..count the due BR_D[0], then change the due in MACTrack `steps` times
+    with a run after each change. Then put the old note bytes back, as a restore of the vault does,
+    and run. Each note then has a pending `due` edit to BR_DL[0] (AC89). Give (old bytes by note
+    number, log of the last run)."""
+    tasks = BR_TASKS[:count]
+    b.ingest("avenue", [dict(t, due=BR_D[0]) for t in tasks])
+    assert b.run().error is False
+    old = {n: task_note(b, n).read_bytes() for n in range(1, count + 1)}
+    for d in BR_D[1:steps + 1]:
+        b.ingest("avenue", [dict(t, due=d) for t in tasks])
+        assert b.run().error is False
+    for n, data in old.items():
+        task_note(b, n).write_bytes(data)
+    with capture_log() as log:
+        assert b.run().error is False
+    return old, log
+
+
+# MCT-003 AC88 run part — each run records the MACTrack value of each shared key in `mt`: three
+# MACTrack due changes give the current value and the two values before it
+def test_bridge_mt_history_run():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[0], weight=2), dict(BR_EVENTS[0], due=BR_D[0])])
+        assert b.run().error is False
+        rid, eid = b.ids()["k1"], b.ids()["x1"]
+        rec = b.snap()["items"][str(rid)]["keys"]
+        assert rec["due"]["mt"] == [BR_DL[0]] and rec["weight"]["mt"] == [2] and rec["status"]["mt"] == [False], rec
+        assert b.snap()["items"][str(eid)]["keys"]["when"]["mt"] == [BR_DL[0]]
+        for n, d in enumerate(BR_D[1:], 1):
+            b.ingest("avenue", [dict(BR_TASKS[0], due=d, weight=2), dict(BR_EVENTS[0], due=d)])
+            assert b.run().error is False
+            want = list(BR_DL[max(0, n - 2):n + 1])
+            rec = b.snap()["items"][str(rid)]["keys"]
+            assert rec["due"]["mt"] == want and rec["due"]["note"] == BR_DL[n], (n, rec)
+            assert rec["weight"]["mt"] == [2] and rec["status"]["mt"] == [False], rec
+            assert b.snap()["items"][str(eid)]["keys"]["when"]["mt"] == want
+            assert note_fields(task_note(b, 1))["due"] == [BR_DL[n]]
+            assert note_fields(event_note(b, 1))["when"] == [BR_DL[n]]
+        assert all_overrides(b) == {}
+
+
+# MCT-003 AC89, risk R3 — a vault edit back to an earlier MACTrack value gives no override: the note
+# keeps it, and the edit is pending. The cases: a due restore, a `status: open` after a MACTrack
+# `done`, a stale editor save with a new weight in the same note (the weight is sent), and a
+# rollback of the vault after several MACTrack changes of two keys
+def test_bridge_restore_old_value():
+    # The due: D1 to D2 in MACTrack, then the note gets D1 again.
+    with local_zone("EST5"), bridge_env() as b:
+        old, log = make_pending(b)
+        assert all_overrides(b) == {}
+        assert task_note(b, 1).read_bytes() == old[1] and note_fields(task_note(b, 1))["due"] == [BR_DL[0]]
+        assert view_item(b, b.ids()["k1"])["due"] == BR_D[1]
+        assert pending_of(b, "k1") == {"due": BR_DL[0]}
+        assert log_lines(log, PENDING_LINE) == [pending_line(1)] and log_lines(log, OVERRIDE_LINE) == []
+    # The status: the item became done in MACTrack, and the note gets `open` again.
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:1])
+        assert b.run().error is False
+        b.ingest("avenue", [dict(BR_TASKS[0], done=True)])
+        assert b.run().error is False
+        assert note_fields(task_note(b, 1))["status"] == ["done"]
+        edit_note(task_note(b, 1), status="open")
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [] and note_fields(task_note(b, 1))["status"] == ["open"], cb.overrides
+        assert pending_of(b, "k1") == {"status": "open"}
+    # A stale editor save: the editor has the text before a MACTrack change of the due, and the user
+    # changes the weight in it. The due edit is pending, and the weight edit is sent.
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[0], weight=2)])
+        assert b.run().error is False
+        rid = b.ids()["k1"]
+        buffer = task_note(b, 1).read_text(encoding="utf-8")
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[1], weight=2)])
+        assert b.run().error is False
+        assert note_fields(task_note(b, 1))["due"] == [BR_DL[1]]
+        task_note(b, 1).write_text(buffer, encoding="utf-8")
+        edit_note(task_note(b, 1), weight=9)
+        with capture_log() as log:
+            assert b.run().error is False
+        o = all_overrides(b)
+        assert set(o) == {rid} and set(o[rid]) == {"weight"} and o[rid]["weight"]["value"] == 9, o
+        assert view_item(b, rid)["due"] == BR_D[1]
+        fields = note_fields(task_note(b, 1))
+        assert fields["due"] == [BR_DL[0]] and fields["weight"] == ["9"], fields
+        assert pending_of(b, "k1") == {"due": BR_DL[0]}
+        assert log_lines(log, OVERRIDE_LINE) == [f"zennotes: override from the vault: item {rid}, key weight"]
+        assert log_lines(log, PENDING_LINE) == [pending_line(1)]
+    # A rollback of the vault after two MACTrack changes of the due and one of the weight: the old
+    # note comes back byte for byte, and no value of it becomes an override.
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[0], weight=2)])
+        assert b.run().error is False
+        old = task_note(b, 1).read_bytes()
+        for d, w in ((BR_D[1], 3), (BR_D[2], 3)):
+            b.ingest("avenue", [dict(BR_TASKS[0], due=d, weight=w)])
+            assert b.run().error is False
+        rec = b.snap()["items"][str(b.ids()["k1"])]["keys"]
+        assert rec["due"]["mt"] == list(BR_DL[:3]) and rec["weight"]["mt"] == [2, 3], rec
+        task_note(b, 1).write_bytes(old)
+        for _ in range(2):
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().written == []
+            assert cb.overrides == [] and task_note(b, 1).read_bytes() == old, cb.overrides
+            assert pending_of(b, "k1") == {"due": BR_DL[0], "weight": "2"}
+            assert log_lines(log, PENDING_LINE) == [pending_line(2)], log.text()
+        assert all_overrides(b) == {}
+
+
+# MCT-003 AC90 edit part — the pending edits of a deleted snapshot, of a snapshot with bad JSON, and
+# of a record that the snapshot no longer has are lost: no override, the note gets the MACTrack
+# value, and the new snapshot has no pending edit; only the bad file gives a log line
+def test_bridge_no_snapshot_no_override():
+    cases = [("absent", lambda b: b.snapshot.unlink()),
+             ("bad", lambda b: b.snapshot.write_text("{not json")),
+             ("no record", lambda b: b.snapshot.write_text(json.dumps(dict(b.snap(), items={}))))]
+    for case, change in cases:
+        with local_zone("EST5"), bridge_env() as b:
+            make_pending(b)
+            assert pending_of(b, "k1") == {"due": BR_DL[0]}, case
+            change(b)
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().error is False, case
+            assert cb.overrides == [] and cb.created == [], (case, cb.overrides)
+            assert note_fields(task_note(b, 1))["due"] == [BR_DL[1]], case
+            assert pending_of(b, "k1") == {}, case
+            assert log_lines(log, PENDING_LINE) == [], (case, log.text())
+            lines = log_lines(log, "snapshot")
+            assert len(lines) == (1 if case == "bad" else 0) and len(log.records) == len(lines), (case, log.text())
+            assert all_overrides(b) == {}, case
+
+
+# MCT-003 AC91 — more than 5 new vault edits in one run give no override, and each becomes a pending
+# edit; 5 new edits give 5 overrides; the pending edits, and an edit that AC89 makes pending, do not
+# count
+def test_bridge_edit_limit():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS)
+        assert b.run().error is False
+        ids = b.ids()
+        b.ingest("avenue", BR_TASKS[:5] + [dict(BR_TASKS[5], done=True)])
+        assert b.run().error is False
+        for n in range(1, 7):
+            edit_note(task_note(b, n), weight=n + 10)
+        with capture_log() as log:
+            assert b.run().error is False
+        assert all_overrides(b) == {} and log_lines(log, OVERRIDE_LINE) == []
+        for n in range(1, 7):
+            assert pending_of(b, f"k{n}") == {"weight": str(n + 10)}, n
+            assert note_fields(task_note(b, n))["weight"] == [str(n + 10)], n
+        assert log_lines(log, PENDING_LINE) == [pending_line(6)], log.text()
+        # 5 new edits, and one more edit that AC89 makes pending (`open` after a MACTrack `done`).
+        for n in range(1, 6):
+            edit_note(task_note(b, n), status="done")
+        edit_note(task_note(b, 6), status="open")
+        with capture_log() as log:
+            assert b.run().error is False
+        o = all_overrides(b)
+        assert set(o) == {ids[f"k{n}"] for n in range(1, 6)}, o
+        assert all(set(v) == {"done"} and v["done"]["value"] is True and v["done"]["origin"] == "zennotes"
+                   for v in o.values()), o
+        assert len(log_lines(log, OVERRIDE_LINE)) == 5, log.text()
+        assert pending_of(b, "k6") == {"weight": "16", "status": "open"}
+        assert all(pending_of(b, f"k{n}") == {"weight": str(n + 10)} for n in range(1, 6))
+        assert log_lines(log, PENDING_LINE) == [pending_line(7)], log.text()
+        # The next run sends nothing more, and the pending edits stay.
+        with record_callbacks() as cb, capture_log() as log:
+            assert b.run().written == []
+        assert cb.overrides == [] and log_lines(log, PENDING_LINE) == [pending_line(7)], cb.overrides
+
+
+# MCT-003 AC107 run part, plan ambiguity A11 — with a snapshot of `version` 2, the run sends no
+# override, makes no manual item, writes no shared key and no title into an existing note, updates
+# the owned keys, makes the note of a new item, and keeps the snapshot file byte for byte; the log
+# has one line
+def test_bridge_foreign_snapshot_run():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[0], weight=2), dict(BR_TASKS[1], weight=4)])
+        assert b.run().error is False
+        edit_note(task_note(b, 1), status="done", weight=7, title="fake-user title")
+        b.snapshot.write_text(json.dumps(dict(b.snap(), version=2)))
+        data = b.snapshot.read_bytes()
+        mine = user_note(b.bridge / "MATH 1ZA3" / "Mine.md", "---\ntags: [task]\ntitle: fake-mine\n---\n")
+        mine_data = mine.read_bytes()
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[1], weight=2, mark=8, out_of=10),
+                            dict(BR_TASKS[1], weight=5, title="Task 2 renamed"), BR_TASKS[2]])
+        for _ in range(2):
+            with capture_log() as log:
+                assert b.run().error is False
+            assert b.snapshot.read_bytes() == data
+            assert all_overrides(b) == {} and manual_rows(b) == {}
+            assert mine.read_bytes() == mine_data
+            one, two = note_fields(task_note(b, 1)), note_fields(task_note(b, 2))
+            assert (one["status"], one["weight"], one["due"], one["title"]) == (
+                ["done"], ["7"], [BR_DL[0]], ["fake-user title"]), one
+            assert one["mark"] == ["8"] and one["out_of"] == ["10"], one
+            assert (two["weight"], two["title"]) == (["4"], ["Task 2"]), two
+            assert note_fields(task_note(b, 3))["title"] == ["Task 3"]
+            assert len(md_files(b.bridge)) == 5, md_files(b.bridge)
+            lines = log_lines(log, "snapshot")
+            assert len(lines) == 1 and len(log.records) == 1, log.text()
+
+
+# MCT-003 AC119 — the snapshot has each pending edit (`mactrack_id`, key, vault value); the note keeps
+# the vault value in later runs; each run with pending edits has exactly one log line with the
+# number and the command, and with no value; a run with no pending edit has no such line
+def test_bridge_pending_kept():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", [dict(t, due=BR_D[0]) for t in BR_TASKS[:2]])
+        with capture_log() as log:
+            assert b.run().error is False
+        assert log_lines(log, PENDING_LINE) == []
+        old = task_note(b, 1).read_bytes()
+        b.ingest("avenue", [dict(t, due=BR_D[1]) for t in BR_TASKS[:2]])
+        assert b.run().error is False
+        task_note(b, 1).write_bytes(old)
+        edit_note(task_note(b, 2), weight=3)
+        with capture_log() as log:
+            assert b.run().error is False
+        rid = b.ids()["k1"]
+        rec = b.snap()["items"][str(rid)]
+        assert rec["keys"]["due"]["pending"] == BR_DL[0] and rec["keys"]["due"]["note"] == BR_DL[0], rec
+        assert [k for k, e in rec["keys"].items() if "pending" in e] == ["due"], rec
+        assert pending_of(b, "k2") == {}
+        assert log_lines(log, PENDING_LINE) == [pending_line(1)], log.text()
+        for _ in range(2):
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().written == []
+            assert cb.overrides == [] and task_note(b, 1).read_bytes() == old
+            assert log_lines(log, PENDING_LINE) == [pending_line(1)], log.text()
+            assert "2026-12-01" not in log.text() and len(log.records) == 1, log.text()
+        assert pending_of(b, "k1") == {"due": BR_DL[0]}
+        # The user puts the MACTrack value into the note: the pending edit ends, with no line.
+        edit_note(task_note(b, 1), due=BR_DL[1])
+        with record_callbacks() as cb, capture_log() as log:
+            assert b.run().error is False
+        assert cb.overrides == [] and pending_of(b, "k1") == {}
+        assert log_lines(log, PENDING_LINE) == [] and log.records == [], log.text()
+
+
+# MCT-003 AC120 — after a pending edit, a newer note value counts: the current MACTrack value ends the
+# pending edit with no override; a value that no rule keeps is sent with the origin `zennotes`; an
+# earlier MACTrack value stays pending with the new value; the older value is never sent
+def test_bridge_pending_newer_value():
+    with local_zone("EST5"), bridge_env() as b:
+        make_pending(b, count=3, steps=2)
+        ids = b.ids()
+        assert all(pending_of(b, f"k{n}") == {"due": BR_DL[0]} for n in (1, 2, 3))
+        edit_note(task_note(b, 1), due=BR_DL[2])
+        edit_note(task_note(b, 2), due="2026-12-09T08:00")
+        edit_note(task_note(b, 3), due=BR_DL[1])
+        with capture_log() as log:
+            assert b.run().error is False
+        o = all_overrides(b)
+        assert set(o) == {ids["k2"]} and due_override(b, ids["k2"]) == "2026-12-09T08:00", o
+        assert pending_of(b, "k1") == {} and pending_of(b, "k2") == {}
+        assert pending_of(b, "k3") == {"due": BR_DL[1]}
+        assert [note_fields(task_note(b, n))["due"] for n in (1, 2, 3)] == [
+            [BR_DL[2]], ["2026-12-09T08:00"], [BR_DL[1]]]
+        assert log_lines(log, PENDING_LINE) == [pending_line(1)], log.text()
+        # Later runs never send the older value BR_DL[0], and send nothing more.
+        for _ in range(2):
+            with record_callbacks() as cb:
+                assert b.run().written == []
+            assert cb.overrides == [], cb.overrides
+        assert all_overrides(b) == o
+
+
+# MCT-003 AC121 — a MACTrack change of a key with a pending edit: the note keeps the vault value, the
+# edit stays pending, and `mt` gets the new value; a new MACTrack value equal to the pending value
+# ends the pending edit with no override
+def test_bridge_pending_mt_change():
+    with local_zone("EST5"), bridge_env() as b:
+        old, _ = make_pending(b, count=2)
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[2]), dict(BR_TASKS[1], due=BR_D[0])])
+        with record_callbacks() as cb, capture_log() as log:
+            assert b.run().error is False
+        assert cb.overrides == [], cb.overrides
+        assert task_note(b, 1).read_bytes() == old[1] and task_note(b, 2).read_bytes() == old[2]
+        assert pending_of(b, "k1") == {"due": BR_DL[0]} and pending_of(b, "k2") == {}
+        one = b.snap()["items"][str(b.ids()["k1"])]["keys"]["due"]
+        assert one["mt"][-1] == BR_DL[2] and one["note"] == BR_DL[0], one
+        two = b.snap()["items"][str(b.ids()["k2"])]["keys"]["due"]
+        assert two["mt"][-1] == BR_DL[0] and two["note"] == BR_DL[0], two
+        assert log_lines(log, PENDING_LINE) == [pending_line(1)], log.text()
+        assert all_overrides(b) == {}
+        # The ended edit stays ended: a later MACTrack change of k2 goes into its note.
+        b.ingest("avenue", [dict(BR_TASKS[0], due=BR_D[2]), dict(BR_TASKS[1], due=BR_D[3])])
+        assert b.run().error is False
+        assert note_fields(task_note(b, 2))["due"] == [BR_DL[3]]
+        assert note_fields(task_note(b, 1))["due"] == [BR_DL[0]] and all_overrides(b) == {}
 
 
 if __name__ == "__main__":
