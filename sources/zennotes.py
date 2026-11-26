@@ -254,7 +254,11 @@ class ReadOnlyError(PermissionError):
     """write_atomic() does not replace a read-only file (spec F5)."""
 
 
-def write_atomic(dir_fd, name, text, new=False):
+class ChangedError(OSError):
+    """write_atomic() does not replace a file that changed after the run read it."""
+
+
+def write_atomic(dir_fd, name, text, new=False, expect=None):
     """Write text (UTF-8) as the file `name` in the folder of dir_fd, through a temporary file in the
     same folder and a rename (AC20). With new, the name must be free: os.link puts the temporary file
     at the name and gives FileExistsError when another program made an entry there after free_name()
@@ -267,7 +271,10 @@ def write_atomic(dir_fd, name, text, new=False):
     the name gives an OSError before the write. A regular file with no write permission for its
     owner gives ReadOnlyError before the write: a rename can replace a read-only file, but the user
     made the file read-only, so the bridge does not change it (spec F5). The new file of an existing
-name gets the permission bits of the old file, so a note with mode 0600 keeps it. On each error, the
+name gets the permission bits of the old file, so a note with mode 0600 keeps it. expect is the
+stat result of the read of the file (Note.st), or None. Just before the rename, a file whose st_ino,
+st_size or st_mtime_ns is not the same as in expect gives ChangedError: a program (for example the
+editor of the user) saved the file after the read, and the rename does not remove that save. On each error, the
     temporary file is removed and the error goes to the caller. The text keeps its line ends."""
     _check_name(name)
     if _before_write is not None:
@@ -302,6 +309,11 @@ name gets the permission bits of the old file, so a note with mode 0600 keeps it
             os.link(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
             os.unlink(temp, dir_fd=dir_fd)
         else:
+            if expect is not None:
+                now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if (now.st_ino, now.st_size, now.st_mtime_ns) != (
+                        expect.st_ino, expect.st_size, expect.st_mtime_ns):
+                    raise ChangedError(errno.EAGAIN, "the file changed after the read")
             os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
@@ -1361,15 +1373,19 @@ def _oldest(notes):
     return best
 
 
-def _write(dirs, path, text, result, new=False):
+def _write(dirs, path, text, result, new=False, expect=None):
     """Write the note at the relative path through write_atomic() in its folder. Give True on
     success. A name that is not a regular file is a skip with one log line (AC16, AC63). A
     read-only file is a skip with one log line, and not an error (spec F5). A new note
     whose name another program took after free_name() is a skip with one log line; the next run
-    gives the next free name (AC61). Each other OSError is an error of the run, with one log line.
+    gives the next free name (AC61). A note that changed after the read (expect, the stat result of
+    the read) is a skip with one log line; the next run reads it again. Each other OSError is an error of the run, with one log line.
     A log line has the path and the error type only (AC41)."""
     try:
-        write_atomic(dirs.get(path[:-1]), path[-1], text, new=new)
+        write_atomic(dirs.get(path[:-1]), path[-1], text, new=new, expect=expect)
+    except ChangedError:
+        log.warning("zennotes: skipped note %s, it changed after the read; the next run reads it again", show(path))
+        return False
     except FileExistsError:
         log.warning("zennotes: skipped new note %s, another program made a file at the name", show(path))
         return False
@@ -1875,7 +1891,7 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
         except ValueError as e:
             log.warning("zennotes: skipped course note %s: %s", show(path), type(e).__name__)
             continue
-        if new == text or _write(dirs, path, new, result, new=made):
+        if new == text or _write(dirs, path, new, result, new=made, expect=None if made else n["st"]):
             snap["courses"][code] = _rel(path)
 
     for it in items:
@@ -1899,7 +1915,7 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
             log.warning("zennotes: skipped note %s: %s", show(n["path"]), type(e).__name__)
             continue
         if new != n["text"]:
-            _write(dirs, n["path"], new, result)
+            _write(dirs, n["path"], new, result, expect=n["st"])
 
     # One log line for a run that ends with pending edits, with their number and no value (AC119).
     count = pending_count(snap)
@@ -1960,7 +1976,7 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
     except ValueError as e:
         log.warning("zennotes: skipped note %s: %s", show(n["path"]), type(e).__name__)
         return
-    if new != text and not _write(dirs, n["path"], new, result):
+    if new != text and not _write(dirs, n["path"], new, result, expect=n["st"]):
         return
     if foreign:
         return

@@ -11830,6 +11830,45 @@ def test_bridge_write_keeps_mode():
             assert got == mode, (n, oct(got))
 
 
+# MCT-003 review fix 5 (AC20) — a user save after the run read a note and before the run writes it
+# is not lost: the run skips the note with one log line (the path, no value), and the next run reads
+# the saved note again; the same applies to a course note and to the note of a deleted item
+CHANGED_LINE = "it changed after the read"
+
+
+def test_bridge_save_during_run():
+    import server
+    from sources import zennotes as zn
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:1])
+        gone = server.create_item(str(b.db), {"course": "MATH 1ZA3", "title": "Own quiz"})
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        names = ("Task 1.md", "MATH 1ZA3.md", "Own quiz.md")
+        b.ingest("avenue", [dict(BR_TASKS[0], weight=50, mark=8, out_of=10)])
+        assert server.delete_item(str(b.db), gone) is True
+
+        def save(dir_fd, name):
+            if name in names:
+                p = folder / name
+                p.write_text(p.read_text(encoding="utf-8") + "fake-user text\n", encoding="utf-8")
+        with replace_attr(zn, "_before_write", save), capture_log() as log:
+            result = b.run()
+        assert result.error is False and result.written == [], result.written
+        assert sorted(log_lines(log, CHANGED_LINE)) == sorted(
+            f"zennotes: skipped note {'MATH 1ZA3/' + n!r}, {CHANGED_LINE}; the next run reads it again"
+            for n in names), log.text()
+        assert "fake-user" not in log.text() and bridge_temps(b.bridge) == [], log.text()
+        assert all((folder / n).read_text(encoding="utf-8").endswith("fake-user text\n") for n in names)
+        with capture_log():
+            assert b.run().error is False
+        assert all((folder / n).read_text(encoding="utf-8").endswith("fake-user text\n") for n in names)
+        assert note_fields(folder / "Task 1.md")["weight"] == ["50"]
+        assert "grade" in note_fields(folder / "MATH 1ZA3.md")
+        assert note_fields(folder / "Own quiz.md")["mactrack_missing"] == ["true"]
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
