@@ -8445,6 +8445,471 @@ def test_snapshot_mt_history():
     assert zn.push_mt(record, "when", "W1") is True and record["keys"]["when"]["mt"] == ["W1"], record
 
 
+class bridge_env(vault_env):
+    """MCT-003 Step 9: vault_env() with a temporary database and a temporary state directory, so
+    each run test has its own zennotes.json. b.bridge is the bridge folder, b.snapshot the path of
+    zennotes.json, b.db the database. b.run() calls server.run_bridge(b.db)."""
+
+    def __enter__(self):
+        import server
+
+        super().__enter__()
+        self.base = Path(tempfile.mkdtemp(prefix="bridge-run-", dir=TEST_HOME))
+        self.state_env = env(XDG_STATE_HOME=str(self.base / "state"))
+        self.state_env.__enter__()
+        self.db = self.base / "test.db"
+        server.create_schema(str(self.db))
+        self.bridge = self.vault.joinpath(*(self.folder or "MACTrack").split("/"))
+        self.snapshot = self.base / "state" / "mactrack" / "zennotes.json"
+        return self
+
+    def __exit__(self, *exc):
+        self.state_env.__exit__(*exc)
+        super().__exit__(*exc)
+
+    def run(self):
+        import server
+
+        return server.run_bridge(self.db)
+
+    def ingest(self, source, items, **extra):
+        import server
+
+        server.ingest(str(self.db), {"source": source, "status": "ok", "items": items, **extra})
+
+    def ids(self):
+        """{source_id: id} of the rows in the database."""
+        c = sqlite3.connect(self.db)
+        try:
+            return dict(c.execute("SELECT source_id, id FROM items"))
+        finally:
+            c.close()
+
+    def snap(self):
+        return json.loads(self.snapshot.read_text(encoding="utf-8"))
+
+
+def md_files(folder):
+    """Give the relative paths of the .md files below folder, in sort order."""
+    return sorted(p.relative_to(folder).as_posix() for p in Path(folder).rglob("*.md"))
+
+
+def note_fields(path):
+    from sources import frontmatter as fm
+
+    text = Path(path).read_text(encoding="utf-8")
+    fields = fm.read(text)[0]
+    assert fields == zn_fields(text), (fields, zn_fields(text))
+    return fields
+
+
+def edit_note(path, remove=(), **values):
+    """Change keys of a note as a user does, with the line writer of the bridge."""
+    from sources import frontmatter as fm
+
+    p = Path(path)
+    p.write_text(fm.update(p.read_text(encoding="utf-8"), set=values, remove=remove), encoding="utf-8")
+
+
+class record_callbacks:
+    """Replace server.set_override and server.create_item with recorders while the block runs."""
+
+    def __enter__(self):
+        import server
+
+        self.overrides, self.created = [], []
+        self.a = replace_attr(server, "set_override", lambda *a, **kw: self.overrides.append((a, kw)))
+        self.b = replace_attr(server, "create_item", lambda *a, **kw: self.created.append((a, kw)))
+        self.a.__enter__()
+        self.b.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.b.__exit__(*exc)
+        self.a.__exit__(*exc)
+
+
+BR_COURSE = "MATH_1ZA3_x_2269"
+BR_URL = "https://avenue.mcmaster.ca/d2l/le/content/6606/viewContent/1/View?ou=6606"
+BR_ITEMS = [
+    {"source_id": "q1", "course": BR_COURSE, "title": "Quiz 1", "due": "2026-12-01T23:59:00-05:00",
+     "weight": 10, "mark": 8, "out_of": 10, "url": BR_URL},
+    {"source_id": "a1", "course": BR_COURSE, "title": "Assignment 1", "due": "2026-12-02", "weight": 30,
+     "done": True},
+    {"source_id": "e1", "course": BR_COURSE, "title": "Midterm 1", "due": "2026-12-03T19:00:00-05:00"},
+    {"source_id": "l1", "course": BR_COURSE, "title": "Lab 2"},
+    {"source_id": "x1", "course": BR_COURSE, "title": "Exam 2"},
+    {"source_id": "h1", "course": BR_COURSE, "title": "Homework 3", "due": "2026-12-04T09:30:00-05:00",
+     "weight": 2.5},
+    {"source_id": "t1", "course": BR_COURSE, "title": "Test 1", "due": "2026-12-05"},
+    {"source_id": "o1", "course": BR_COURSE, "title": "Reading reflection", "weight": 5},
+]
+
+
+# MCT-003 AC1-AC3, AC6-AC9, AC42 path part, AC53, AC106 run part — the first run makes one note for
+# each item and one course note for each course; with no vault, run_bridge() does nothing
+def test_bridge_run_creates_notes():
+    import server
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    # With no MACTRACK_VAULT, run_bridge() reads and writes nothing and writes no log line.
+    absent = TEST_HOME / "bridge-absent.db"
+    with env(MACTRACK_VAULT=None), capture_log() as log:
+        assert server.run_bridge(absent) is None
+    assert log.records == [] and not absent.exists(), log.text()
+
+    with local_zone("EST5"), bridge_env() as b, capture_log() as log:
+        b.ingest("avenue", BR_ITEMS)
+        manual = server.create_item(str(b.db), {"course": "MATH 1ZA3", "title": "Practice set 1"})
+        ids = b.ids()
+        result = b.run()
+        assert result.error is False and log.records == [], log.text()
+        # Only the bridge folder is in the vault (AC42 default folder).
+        assert os.listdir(b.vault) == ["MACTrack"], os.listdir(b.vault)
+        folder = b.bridge / "MATH 1ZA3"
+        assert md_files(b.bridge) == sorted(f"MATH 1ZA3/{n}.md" for n in (
+            "MATH 1ZA3", "Quiz 1", "Assignment 1", "Midterm 1", "Lab 2", "Exam 2", "Homework 3", "Test 1",
+            "Reading reflection", "Practice set 1")), md_files(b.bridge)
+        assert sorted(result.written) == md_files(b.bridge), result.written
+        common = {"course": ["MATH 1ZA3"]}
+        # AC1, AC6, AC7, AC9: a task note with a mark is done, and has the numbers and the URL.
+        assert note_fields(folder / "Quiz 1.md") == dict(
+            common, tags=["task"], status=["done"], due=["2026-12-01T23:59"], mactrack_id=[str(ids["q1"])],
+            title=["Quiz 1"], kind=["quiz"], weight=["10"], mark=["8"], out_of=["10"], url=[BR_URL])
+        assert note_fields(folder / "Assignment 1.md") == dict(
+            common, tags=["task"], status=["done"], due=["2026-12-02"], mactrack_id=[str(ids["a1"])],
+            title=["Assignment 1"], kind=["assignment"], weight=["30"])
+        assert note_fields(folder / "Homework 3.md") == dict(
+            common, tags=["task"], status=["open"], due=["2026-12-04T09:30"], mactrack_id=[str(ids["h1"])],
+            title=["Homework 3"], kind=["homework"], weight=["2.5"])
+        # A new note of a not-done item has `status: open` (AC9); an exam with no due is a task (AC56).
+        for name, sid, kind in (("Lab 2", "l1", "lab"), ("Exam 2", "x1", "exam")):
+            assert note_fields(folder / f"{name}.md") == dict(
+                common, tags=["task"], status=["open"], mactrack_id=[str(ids[sid])], title=[name], kind=[kind]), name
+        assert note_fields(folder / "Reading reflection.md")["kind"] == ["other"]
+        practice = note_fields(folder / "Practice set 1.md")
+        assert practice["kind"] == ["practice"] and practice["mactrack_id"] == [str(manual)], practice
+        assert practice["tags"] == ["task"] and practice["status"] == ["open"], practice
+        # AC2: an event note has `page-type: event` and `when`, and no marker and no `status`.
+        text = (folder / "Midterm 1.md").read_text()
+        assert note_fields(folder / "Midterm 1.md") == dict(
+            common, **{"page-type": ["event"]}, when=["2026-12-03T19:00"], mactrack_id=[str(ids["e1"])],
+            title=["Midterm 1"], kind=["midterm"]), text
+        assert fm.has_page_type(text, "event") and not fm.has_page_type(text, "task"), text
+        assert note_fields(folder / "Test 1.md")["when"] == ["2026-12-05"]
+        # AC8, AC53: the course note at <course>/<course>.md has the grade data of course_view().
+        course = server.course_view(str(b.db))["courses"]["MATH 1ZA3"]
+        fields = note_fields(folder / "MATH 1ZA3.md")
+        assert fields == {"mactrack_course": ["MATH 1ZA3"], "grade": [fm.scalar(zn._number(course["grade"]))],
+                          "graded_pct": [fm.scalar(zn._number(course["graded_pct"]))],
+                          "approximate": ["false"], "events": ["false"]}, fields
+        assert float(fields["grade"][0]) == course["grade"] == 80, course
+        # AC106: the snapshot has `version` 1 and one record for each item note.
+        snap = b.snap()
+        assert snap["version"] == 1, snap
+        assert sorted(snap["items"]) == sorted(str(i) for i in list(ids.values())), snap["items"]
+        assert snap["items"][str(ids["q1"])]["path"] == "MATH 1ZA3/Quiz 1.md", snap
+        assert snap["courses"] == {"MATH 1ZA3": "MATH 1ZA3/MATH 1ZA3.md"}, snap["courses"]
+
+    # AC3: the zn setting `page-type` gives `page-type: task` and no task tag.
+    with bridge_env(marker="page-type") as b:
+        b.ingest("avenue", BR_ITEMS[3:4])
+        assert b.run().error is False
+        text = (b.bridge / "MATH 1ZA3" / "Lab 2.md").read_text()
+        assert fm.has_page_type(text, "task") and "tags" not in note_fields(b.bridge / "MATH 1ZA3" / "Lab 2.md"), text
+    # AC42: MACTRACK_VAULT_FOLDER gives the bridge folder below the vault.
+    with bridge_env(folder="School/Bridge") as b:
+        b.ingest("avenue", BR_ITEMS[3:4])
+        assert b.run().error is False
+        assert os.listdir(b.vault) == ["School"] and os.listdir(b.vault / "School") == ["Bridge"]
+        assert md_files(b.vault / "School" / "Bridge") == ["MATH 1ZA3/Lab 2.md", "MATH 1ZA3/MATH 1ZA3.md"]
+
+
+# MCT-003 AC51 — a second run with no change in MACTrack and no change in the vault writes no file:
+# the bytes and st_mtime_ns of each file stay, and the run calls no os.replace
+def test_bridge_run_no_change_no_write():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS, course_info=[{"course": BR_COURSE, "name": "Room", "value": "T13\t107"}])
+        b.ingest("avenue", BR_ITEMS[1:])  # q1 is missing now
+        assert b.run().error is False
+        assert note_fields(b.bridge / "MATH 1ZA3" / "Quiz 1.md")["mactrack_missing"] == ["true"]
+        before, snap = tree_state(b.bridge), b.snapshot.read_bytes()
+        for _ in range(2):
+            with record_calls("replace") as replaces, capture_log() as log:
+                result = b.run()
+            assert result.error is False and result.written == [], result.written
+            assert replaces.calls == [] and log.records == [], (replaces.calls, log.text())
+            assert tree_state(b.bridge) == before
+            assert b.snapshot.read_bytes() == snap
+
+
+# MCT-003 AC90 first-run part — with no snapshot file, a snapshot file that the bridge cannot parse,
+# or no record for a note, the run sends no override and writes the MACTrack values into the notes
+def test_bridge_first_run_no_override():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        quiz, lab, midterm = folder / "Homework 3.md", folder / "Lab 2.md", folder / "Midterm 1.md"
+        want = {p: p.read_bytes() for p in (quiz, lab, midterm)}
+
+        def user_edits():
+            edit_note(quiz, status="done", due="2026-12-09T10:00", weight=7)
+            edit_note(lab, status="cancelled", weight=3)
+            edit_note(midterm, when="2026-12-10")
+
+        cases = [("absent", lambda: b.snapshot.unlink()),
+                 ("bad", lambda: b.snapshot.write_text("{not json")),
+                 ("no record", lambda: b.snapshot.write_text(json.dumps(dict(b.snap(), items={}))))]
+        for case, change in cases:
+            user_edits()
+            change()
+            with record_callbacks() as cb, capture_log() as log:
+                result = b.run()
+            assert result.error is False, case
+            assert cb.overrides == [] and cb.created == [], (case, cb.overrides, cb.created)
+            for p, data in want.items():
+                assert p.read_bytes() == data, (case, p.name, p.read_text())
+            lines = log_lines(log, "snapshot")
+            assert len(lines) == (1 if case == "bad" else 0) and len(log.records) == len(lines), (case, log.text())
+            snap = b.snap()
+            assert snap["version"] == 1 and len(snap["items"]) == len(BR_ITEMS), (case, snap)
+
+
+# MCT-003 AC12 — a note keeps its `mactrack_id` when a higher-priority row joins the group of the
+# item and the visible `id` changes; the run updates the same note and makes no second note
+def test_bridge_identity_group():
+    with bridge_env() as b:
+        b.ingest("crowdmark", [CM])
+        assert b.run().error is False
+        cm_id = b.ids()["cm-77"]
+        folder = b.bridge / "MATH 1ZA3"
+        assert md_files(folder) == ["Assignment 2.md", "MATH 1ZA3.md"], md_files(folder)
+        b.ingest("avenue", [AV])
+        av_id = b.ids()["dropbox:1"]
+        assert av_id != cm_id
+        for _ in range(2):
+            assert b.run().error is False
+            assert md_files(folder) == ["Assignment 2.md", "MATH 1ZA3.md"], md_files(folder)
+            fields = note_fields(folder / "Assignment 2.md")
+            # The first mactrack_id stays, and the title of the kept (avenue) row comes (AC11).
+            assert fields["mactrack_id"] == [str(cm_id)] and fields["title"] == [AV["title"]], fields
+            record = b.snap()["items"][str(cm_id)]
+            assert record["ids"] == sorted([cm_id, av_id]) and record["path"] == "MATH 1ZA3/Assignment 2.md", record
+            assert str(av_id) not in b.snap()["items"], b.snap()
+        # With no snapshot, the run finds the note by its mactrack_id in the `ids` of the item.
+        b.snapshot.unlink()
+        assert b.run().error is False
+        assert md_files(folder) == ["Assignment 2.md", "MATH 1ZA3.md"], md_files(folder)
+        assert note_fields(folder / "Assignment 2.md")["mactrack_id"] == [str(cm_id)]
+
+
+# MCT-003 AC13 — a note that the user moved to a sub-folder (level 3) is updated at its new path,
+# and the run makes no second note
+def test_bridge_moved_note():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        deep = folder / "a" / "b"
+        deep.mkdir(parents=True)
+        os.replace(folder / "Quiz 1.md", deep / "Quiz 1.md")
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=12)])
+        assert b.run().error is False
+        assert md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/a/b/Quiz 1.md"], md_files(b.bridge)
+        assert note_fields(deep / "Quiz 1.md")["weight"] == ["12"]
+        assert b.snap()["items"][str(b.ids()["q1"])]["path"] == "MATH 1ZA3/a/b/Quiz 1.md"
+        # With no snapshot, the mactrack_id finds the note in another folder.
+        b.snapshot.unlink()
+        other = b.bridge / "Mine"
+        other.mkdir()
+        os.replace(deep / "Quiz 1.md", other / "q.md")
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=14)])
+        assert b.run().error is False
+        assert md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "Mine/q.md"], md_files(b.bridge)
+        assert note_fields(other / "q.md")["weight"] == ["14"]
+
+
+# MCT-003 AC14, AC64 — the note of a missing synced row and of a deleted manual item stays, with
+# `mactrack_missing: true`; the key goes away when the row is no longer missing
+def test_bridge_missing_and_back():
+    import server
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[2:4])
+        manual = server.create_item(str(b.db), {"course": "MATH 1ZA3", "title": "Own quiz", "weight": 4})
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        files = md_files(b.bridge)
+        lab = folder / "Lab 2.md"
+        assert "mactrack_missing" not in note_fields(lab)
+        b.ingest("avenue", BR_ITEMS[2:3])  # Lab 2 is missing now
+        assert b.run().error is False
+        assert note_fields(lab)["mactrack_missing"] == ["true"] and md_files(b.bridge) == files
+        b.ingest("avenue", BR_ITEMS[2:4])  # AC64: Lab 2 comes back
+        assert b.run().error is False
+        assert "mactrack_missing" not in note_fields(lab) and md_files(b.bridge) == files
+        # A deleted manual item: the note stays; only `mactrack_missing: true` is new.
+        own = folder / "Own quiz.md"
+        before = own.read_text()
+        assert server.delete_item(str(b.db), manual) is True
+        assert b.run().error is False
+        assert md_files(b.bridge) == files
+        fields = note_fields(own)
+        assert fields["mactrack_missing"] == ["true"] and fields["mactrack_id"] == [str(manual)], fields
+        assert own.read_text() == before.replace("\n---\n", "\nmactrack_missing: true\n---\n", 1), own.read_text()
+        # The next run writes nothing, and the record of the deleted item stays.
+        assert b.run().written == [] and str(manual) in b.snap()["items"]
+
+
+# MCT-003 AC11, AC76 — a new MACTrack title changes only the `title` key, and the path stays; a
+# title that the user changed stays, and MACTrack gets no title override
+def test_bridge_title_rule():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[3:4])
+        assert b.run().error is False
+        note = b.bridge / "MATH 1ZA3" / "Lab 2.md"
+        before = note.read_text()
+        b.ingest("avenue", [dict(BR_ITEMS[3], title="Lab 2 (revised)")])
+        assert b.run().error is False
+        assert md_files(b.bridge) == ["MATH 1ZA3/Lab 2.md", "MATH 1ZA3/MATH 1ZA3.md"], md_files(b.bridge)
+        assert note.read_text() == before.replace("title: Lab 2\n", "title: Lab 2 (revised)\n"), note.read_text()
+        # AC76: the user title stays when MACTrack changes the title again.
+        edit_note(note, title="My lab")
+        b.ingest("avenue", [dict(BR_ITEMS[3], title="Lab 2 final")])
+        with record_callbacks() as cb:
+            assert b.run().error is False
+        assert note_fields(note)["title"] == ["My lab"] and cb.overrides == [], cb.overrides
+        sid = str(b.ids()["l1"])
+        assert b.snap()["items"][sid]["title"] == "Lab 2 (revised)", b.snap()["items"][sid]
+        # A note title equal to the last title that the bridge wrote gets the MACTrack title.
+        edit_note(note, title="Lab 2 (revised)")
+        assert b.run().error is False
+        assert note_fields(note)["title"] == ["Lab 2 final"] and b.snap()["items"][sid]["title"] == "Lab 2 final"
+        assert md_files(b.bridge) == ["MATH 1ZA3/Lab 2.md", "MATH 1ZA3/MATH 1ZA3.md"]
+
+
+# MCT-003 AC19 run part — a run that changes a key keeps the body, the comments and the user keys
+# byte for byte, with LF and with CRLF line ends
+def test_bridge_keeps_user_bytes():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        note = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+        text = note.read_text()
+        user = text.replace("---\ntags:", "---\n# my comment\npriority: high\ntags:", 1) + \
+            "My text with [[Link]] and #tag\n\n- [ ] sub task due:2026-12-01\n"
+        item = dict(BR_ITEMS[0])
+        for eol, (key, old, value, new) in (("\n", ("due", "2026-12-01T23:59", "2026-12-02T08:00:00-05:00", "2026-12-02T08:00")),
+                                            ("\r\n", ("weight", "10", 15, "15"))):
+            start = user.replace("\n", eol)
+            note.write_bytes(start.encode())
+            item[key] = value  # the earlier change stays, so only one key changes in each run
+            b.ingest("avenue", [item])
+            assert b.run().error is False
+            want = start.replace(f"{key}: {old}{eol}", f"{key}: {new}{eol}", 1)
+            assert want != start and note.read_bytes() == want.encode(), note.read_bytes()
+            user = want.replace("\r\n", "\n")
+
+
+# MCT-003 AC20 run part — each note goes through a temporary file in its folder and os.replace with
+# the same folder descriptor for the two names; no temporary file stays, also after a failed rename
+def test_bridge_no_temp_left():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS)
+        with record_calls("replace") as replaces:
+            result = b.run()
+        assert result.error is False
+        notes = [c for c in replaces.calls if str(c[0][0]).startswith(".mactrack-")]
+        assert len(notes) == len(result.written) == len(BR_ITEMS) + 1, (replaces.calls, result.written)
+        for args, kw in notes:
+            assert args[0].endswith(".tmp") and "/" not in args[1], args
+            assert isinstance(kw.get("src_dir_fd"), int) and kw["src_dir_fd"] == kw["dst_dir_fd"], kw
+        assert bridge_temps(b.vault) == [], bridge_temps(b.vault)
+        # A rename that fails: the run has an error, the note does not change, no temporary file
+        # stays, and the log has the path and no text of the error.
+        note = b.bridge / "MATH 1ZA3" / "Lab 2.md"
+        before = note.read_bytes()
+        b.ingest("avenue", [dict(i, weight=9) if i["source_id"] == "l1" else i for i in BR_ITEMS])
+
+        def fail(args):
+            if str(args[0]).startswith(".mactrack-"):
+                raise OSError(28, "fake-no space left")
+
+        with record_calls("replace", fail=fail), capture_log() as log:
+            result = b.run()
+        assert result.error is True and result.written == [], result.written
+        assert note.read_bytes() == before and bridge_temps(b.vault) == [], bridge_temps(b.vault)
+        assert len(log_lines(log, "Lab 2.md")) == 1 and "fake-" not in log.text(), log.text()
+        sid = str(b.ids()["l1"])
+        assert b.snap()["items"][sid]["keys"]["weight"]["mt"] == [None], b.snap()["items"][sid]
+        # The next run writes the note, and the course note (the new weight changes graded_pct).
+        written = b.run().written
+        assert sorted(written) == ["MATH 1ZA3/Lab 2.md", "MATH 1ZA3/MATH 1ZA3.md"], written
+        assert note_fields(note)["weight"] == ["9"]
+
+
+# MCT-003 AC21 — no file of the bridge folder contains the value of token.txt or a cookie value of
+# session.json, also when an item URL has the cookie value in its query (AC109)
+def test_bridge_no_secret_in_notes():
+    from sources import store
+
+    token, cookie = "fake-token-5f3a9c", "fake-cookie-77d1e0"
+    with bridge_env() as b:
+        (b.base / "token.txt").write_text(token + "\n")
+        store.write_session([st_cookie("d2lSessionVal", cookie, NOW)], now=NOW)
+        assert cookie in Path(store.session_path()).read_text()
+        b.ingest("avenue", [dict(BR_ITEMS[0], url=BR_URL + "&session=" + cookie),
+                            dict(BR_ITEMS[1], url="https://avenue.mcmaster.ca/x#token=" + token)])
+        assert b.run().error is False
+        files = [p for p in b.bridge.rglob("*") if p.is_file()]
+        assert len(files) == 3, files
+        for p in files + [b.snapshot]:
+            data = p.read_bytes()
+            assert token.encode() not in data and cookie.encode() not in data, p
+        assert "url" not in note_fields(b.bridge / "MATH 1ZA3" / "Quiz 1.md")
+
+
+# MCT-003 AC54 run part, AC80, AC81 run part — the course note has the info lines in one fenced
+# block between the MACTrack markers; user text outside the block stays byte for byte when the
+# info changes; a changed or removed `events` key becomes `events: false` again
+def test_bridge_course_note_run():
+    from sources import frontmatter as fm
+    from sources import zennotes as zn
+
+    info = ["- [ ] x due:2026-12-01", "- x when:2026-12-01", "x when:2026-12-01", "@repeat:weekly",
+            "#tag", "[[Note]]", "```"]
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[3:4] + [dict(BR_ITEMS[3], source_id="c2", course="CHEM_1A03_y")],
+                 course_info=[{"course": BR_COURSE, "name": f"Line {n}", "value": v} for n, v in enumerate(info)]
+                 + [{"course": BR_COURSE, "name": v} for v in info])
+        assert b.run().error is False
+        note = b.bridge / "MATH 1ZA3" / "MATH 1ZA3.md"
+        text = note.read_text()
+        assert note_fields(note)["events"] == ["false"], text
+        body = fm.split(text)[1]
+        for outside in zn_outside_lines(body):
+            assert outside == [zn.INFO_START, zn.INFO_END, ""], outside
+        lines = body.split("\n")
+        assert lines[1] == lines[-3] == "```" and lines[-4] == "\\```", lines
+        # A course with no info has no block.
+        assert fm.split((b.bridge / "CHEM 1A03" / "CHEM 1A03.md").read_text())[1] == ""
+        # User text before and after the block, and a changed `events` key.
+        head, block = text[:len(text) - len(body)], body
+        before, after = "# My notes\n\nSee the lab #tag.\n\n", "\nafter [[Link]]\n"
+        note.write_text(head.replace("events: false", "events: true") + before + block + after)
+        assert b.run().error is False
+        assert note.read_text() == head + before + block + after, note.read_text()
+        # A removed `events` key comes back, and new info changes only the block.
+        note.write_text(head.replace("events: false\n", "") + before + block + after)
+        b.ingest("avenue", BR_ITEMS[3:4], course_info=[{"course": BR_COURSE, "name": "Room", "value": "T13 107"}])
+        assert b.run().error is False
+        new = note.read_text()
+        assert note_fields(note)["events"] == ["false"], new
+        assert new == head + before + "\n".join([zn.INFO_START, "```", "Room: T13 107", "```", zn.INFO_END]) + "\n" + after, new
+
+
 
 if __name__ == "__main__":
     failed = 0

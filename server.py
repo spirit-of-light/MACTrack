@@ -26,6 +26,7 @@ import pypdf
 import sources.session
 import sources.store
 import sources.sync
+import sources.zennotes
 
 HERE = Path(__file__).resolve().parent
 ADDR = ("127.0.0.1", 8000)
@@ -586,6 +587,33 @@ def take_lock(path=None):
 def release_lock(fd):
     """Release the sync lock that take_lock() gave."""
     os.close(fd)
+
+
+def run_bridge(db, accept=False):
+    """Do one run of the ZenNotes bridge (spec MCT-003) for db, and give its sources.zennotes.Result.
+
+    The caller holds sync.lock (AC47). With no MACTRACK_VAULT, do nothing, write no log line and
+    give None (plan decision 18). A bad MACTRACK_VAULT or MACTRACK_VAULT_FOLDER value gives one log
+    line and a Result with error True, and the run writes no file (AC17, AC50). The callbacks into
+    the database run in this process, with no HTTP request (AC34)."""
+    config, reason = sources.zennotes.config()
+    if config is None:
+        if reason == sources.zennotes.NO_VAULT:
+            return None
+        sources.zennotes.log.error("zennotes: %s", reason)
+        result = sources.zennotes.Result()
+        result.error = True
+        return result
+    db = str(db)
+    return sources.zennotes.run(
+        config,
+        view=lambda: course_view(db),
+        set_override=lambda item_id, fields: set_override(db, item_id, fields),
+        create_item=lambda body: create_item(db, body),
+        snapshot_path=sources.store.bridge_path(),
+        marker=sources.zennotes.zn_marker(),
+        readback=config.readback, accept=accept,
+    )
 
 
 def ensure_token(path):

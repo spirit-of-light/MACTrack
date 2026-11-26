@@ -53,7 +53,8 @@ from datetime import date, datetime
 from urllib.parse import urlsplit
 
 from . import HOSTS, store
-from .frontmatter import SPACES, clean, has_page_type, has_task_tag, read
+from .frontmatter import (SPACES, FrontmatterError, clean, first, has_page_type, has_task_tag, read,
+                          split, update)
 
 DEFAULT_FOLDER = "MACTrack"
 NAME_CHARS = 100  # the maximum number of characters of a file name (AC62)
@@ -833,3 +834,393 @@ def push_mt(record, key, value):
     mt = [v for v in mt if not _same(v, value)] + [value]
     entry["mt"] = mt[-MT_KEEP:]
     return True
+
+
+# ---- The run (spec MCT-003 AC1-AC3, AC6-AC9, AC11-AC14, AC19-AC21, AC42, AC51, AC53, AC54, AC64,
+# AC76, AC80, AC81, AC90, AC106, plan decisions 3, 5 and 8) -------------------------------------------
+#
+# A run reads the bridge folder, matches each note to an item, and writes the MACTrack values into
+# the notes. It writes a note only when its text changes (AC51). It never renames, moves or deletes
+# a note. This version of the run sends no override and makes no item: the edits from the vault
+# come in later steps of the plan.
+
+SHARED_KEYS = ("status", "due", "when", "weight")  # the shared keys of an item note (spec terms)
+
+
+class Result:
+    """The result of run(). error is True when the run had an error (plan decision 8). written is
+    the list of the relative paths (text) of the notes that the run wrote, in write order."""
+
+    def __init__(self):
+        self.error = False
+        self.written = []
+
+
+class _Dirs:
+    """The open folder descriptors of one run, by the relative path of the folder (a tuple). The
+    bridge folder is (). Each folder is opened with open_dir() relative to its parent (AC97)."""
+
+    def __init__(self, root_fd):
+        self.fds = {(): root_fd}
+
+    def get(self, folder, make=False):
+        fd = self.fds.get(folder)
+        if fd is None:
+            fd = open_dir(self.get(folder[:-1], make), folder[-1], make=make)
+            self.fds[folder] = fd
+        return fd
+
+    def close(self):
+        for fd in self.fds.values():
+            os.close(fd)
+        self.fds = {}
+
+
+def _rel(path):
+    """Give the relative path text of a tuple of components, as the snapshot keeps it."""
+    return "/".join(path)
+
+
+def _under(path, skipped):
+    """True when path, or a folder above it, is in skipped."""
+    return any(path[:n] in skipped for n in range(1, len(path) + 1))
+
+
+def course_folder(code):
+    """Give the name of the course folder of a course code (AC15, AC53). The rules of file_name()
+    apply. A code that gives an empty name gives `course`."""
+    name = file_name("" if code is None else str(code), "")
+    return "course" if name == "item-" else name
+
+
+def _mid_value(mid):
+    """Give the `mactrack_id` value to write: a number for a text of ASCII digits, else the text."""
+    return int(mid) if mid.isascii() and mid.isdigit() else mid
+
+
+def _mt_value(item, key):
+    """Give the MACTrack value of a shared key of an item, as the snapshot keeps it (plan decision 4):
+    `status` as done or not done, `due` and `when` as the local date and time, `weight` as a number."""
+    if key == "status":
+        return bool(item.get("done")) or item.get("mark") is not None
+    if key in ("due", "when"):
+        return local_due(item.get("due"))
+    return _number(item.get("weight"))
+
+
+def _shared_keys(event):
+    """Give the shared keys of a task note or of an event note."""
+    return ("when", "weight") if event else ("status", "due", "weight")
+
+
+def _remember(record, item, path, final, title):
+    """Write the snapshot record of the note of an item after a run read or wrote the note.
+
+    record gets the relative path, the ids of the merged group, the note type, the last title that
+    the bridge wrote (when title is not None), and for each shared key the MACTrack value (push_mt(),
+    AC88) and the note value. A key of the other note type goes out of the record."""
+    event = is_event(item)
+    record["path"] = _rel(path)
+    record["ids"] = sorted(item.get("ids") or [item["id"]])
+    record["type"] = "event" if event else "task"
+    if title is not None:
+        record["title"] = title
+    fields = read(final)[0]
+    keys = _shared_keys(event)
+    if not isinstance(record.get("keys"), dict):
+        record["keys"] = {}
+    for key in list(record["keys"]):
+        if key not in keys:
+            del record["keys"][key]
+    for key in keys:
+        push_mt(record, key, _mt_value(item, key))
+        values = fields.get(key)
+        record["keys"][key]["note"] = values[0] if values else None
+
+
+def _write(dirs, path, text, result):
+    """Write the note at the relative path through write_atomic() in its folder. Give True on
+    success. A name that is not a regular file is a skip with one log line (AC16, AC63). Each other
+    OSError is an error of the run, with one log line. A log line has the path and the error type
+    only (AC41)."""
+    try:
+        write_atomic(dirs.get(path[:-1]), path[-1], text)
+    except OSError as e:
+        if e.errno == errno.EEXIST:
+            log.warning("zennotes: skipped note %s, not a regular file", show(path))
+        else:
+            log.error("zennotes: note %s not written: %s", show(path), type(e).__name__)
+            result.error = True
+        return False
+    result.written.append(_rel(path))
+    return True
+
+
+def _course_text(text, code, course, path):
+    """Give the course note text with the keys of course_keys() and the info block (AC8, AC53,
+    AC54, AC78-AC81). Bad info markers give one log line, and the body does not change."""
+    set_, remove = course_keys(code, course)
+    new = update(text, set=set_, remove=remove)
+    body = split(new)[1]
+    head = new[:len(new) - len(body)]
+    try:
+        body = info_block(body, course.get("info"))
+    except ValueError:
+        log.warning("zennotes: course note %s, %s; the body is not changed", show(path), BAD_INFO_MARKERS)
+    return head + body
+
+
+def _read_notes(dirs, found, skipped):
+    """Read each `.md` file of the scan. Give the list of notes: dicts with `path`, `text` and
+    `fields`. A note that read_note() skips, or whose frontmatter the reader cannot read (AC71),
+    goes into skipped with one log line."""
+    notes = []
+    for f in found.files:
+        if not f.name.endswith(".md"):
+            continue
+        try:
+            fd = dirs.get(f.path[:-1])
+        except (OSError, ValueError) as e:
+            log.warning("zennotes: skipped folder %s: %s", show(f.path[:-1]), type(e).__name__)
+            skipped.add(f.path[:-1])
+            continue
+        note = read_note(fd, f.name, f.path)
+        if note is None:
+            skipped.add(f.path)
+            continue
+        try:
+            fields = read(note.text)[0]
+        except FrontmatterError:
+            log.warning("zennotes: skipped note %s, frontmatter that the reader cannot read", show(f.path))
+            skipped.add(f.path)
+            continue
+        notes.append({"path": f.path, "text": note.text, "fields": fields})
+    return notes
+
+
+def run(root, view, set_override, create_item, snapshot_path, marker, readback=True, accept=False):
+    """Do one run of the bridge, and give a Result.
+
+    root is the Config of config(). view() gives course_view() of MACTrack. set_override(item_id,
+    fields) and create_item(body) are the MACTrack callbacks; this version of the run calls neither.
+    snapshot_path is the path of zennotes.json (None gives store.bridge_path()). marker is the zn
+    setting of zn_marker(). readback and accept are for the edits from the vault (AC92, AC96).
+
+    The run opens the bridge folder (open_root()), scans it, reads each note, and matches each note
+    to an item (plan decision 5): first by the relative path of a snapshot record, then by its
+    `mactrack_id`. A note belongs to the item whose `ids` contain the `mactrack_id`, or one of the
+    ids of the snapshot record (AC12, AC13). Then the run writes the course notes (AC8, AC53, AC54,
+    AC80), updates the note of each item, makes the note of each item with no note (AC1-AC9), marks
+    the note of a deleted item with `mactrack_missing: true` (AC14), and writes the snapshot (AC106).
+
+    The title rule (AC11, AC76): the run writes a new MACTrack title only when the `title` of the
+    note is the last title that the bridge wrote, or when the note has no snapshot record. With the
+    snapshot state `absent` or `bad`, no note has a record (AC90). With the state `foreign`, the run
+    writes no shared key and no title into a note that exists, and does not write the snapshot
+    (AC107). The run never calls a callback other than view() in this version."""
+    result = Result()
+    old, state = load_snapshot(snapshot_path)
+    snap = json.loads(json.dumps(old))
+    try:
+        root_fd = open_root(root.vault, root.folder)
+    except (OSError, ValueError) as e:
+        log.error("zennotes: the bridge folder cannot be opened: %s", type(e).__name__)
+        result.error = True
+        return result
+    dirs = _Dirs(root_fd)
+    try:
+        if _run(dirs, view, snap, state, marker, result) and state != "foreign" and (
+                state != "ok" or snap != old):
+            try:
+                save_snapshot(snapshot_path, snap)
+            except OSError as e:
+                log.error("zennotes: the snapshot file not written: %s", type(e).__name__)
+                result.error = True
+    finally:
+        dirs.close()
+    return result
+
+
+def _run(dirs, view, snap, state, marker, result):
+    """The body of run(). Give True when the run came to its end, so the snapshot can be written."""
+    found = scan(dirs.fds[()])
+    if found.error:
+        result.error = True
+        return False
+    try:
+        data = view()
+    except Exception as e:
+        log.error("zennotes: the MACTrack data cannot be read: %s", type(e).__name__)
+        result.error = True
+        return False
+    items = [it for it in data.get("items") or () if isinstance(it, dict) and isinstance(it.get("id"), int)]
+    courses = data.get("courses") or {}
+    foreign = state == "foreign"
+    records = snap["items"]
+    skipped = set(found.skipped)
+    notes = _read_notes(dirs, found, skipped)
+
+    # The identity of each note (plan decision 5).
+    item_paths, course_paths = {}, {}
+    for mid, rec in records.items():
+        if isinstance(rec, dict) and isinstance(rec.get("path"), str):
+            item_paths.setdefault(rec["path"], mid)
+    for code, path in snap["courses"].items():
+        if isinstance(path, str):
+            course_paths.setdefault(path, code)
+    item_notes, course_notes = [], []
+    for n in notes:
+        rel = _rel(n["path"])
+        mid = first(n["fields"].get("mactrack_id", []))
+        code = first(n["fields"].get("mactrack_course", []))
+        if rel in course_paths:
+            n["code"] = course_paths[rel]
+            course_notes.append(n)
+        elif rel in item_paths:
+            n["mid"], n["by_path"] = item_paths[rel], True
+            item_notes.append(n)
+        elif mid:
+            n["mid"], n["by_path"] = mid, False
+            item_notes.append(n)
+        elif code:
+            n["code"] = code
+            course_notes.append(n)
+        # Each other note is a note of the user. This version of the run does not read it.
+
+    by_id = {}
+    for it in items:
+        for i in it.get("ids") or [it["id"]]:
+            by_id.setdefault(i, it)
+
+    def item_of(mid):
+        ids = [int(mid)] if mid.isascii() and mid.isdigit() else []
+        rec = records.get(mid)
+        if isinstance(rec, dict) and isinstance(rec.get("ids"), list):
+            ids += [i for i in rec["ids"] if isinstance(i, int)]
+        return next((by_id[i] for i in ids if i in by_id), None)
+
+    owner, gone = {}, []
+    for n in sorted(item_notes, key=lambda n: (not n["by_path"], n["path"])):
+        it = item_of(n["mid"])
+        if it is None:
+            if n["mid"] in records or (n["mid"].isascii() and n["mid"].isdigit()):
+                gone.append(n)
+        elif it["id"] in owner:
+            log.warning("zennotes: skipped note %s, a second note of item %d", show(n["path"]), it["id"])
+        else:
+            owner[it["id"]] = n
+    # An item whose note the run skipped keeps its note: the run makes no second note (AC105).
+    kept = set()
+    for mid, rec in records.items():
+        if isinstance(rec, dict) and isinstance(rec.get("path"), str) and rec["path"]:
+            if _under(tuple(rec["path"].split("/")), skipped):
+                it = item_of(mid)
+                if it is not None:
+                    kept.add(it["id"])
+
+    # The course notes first, so that `<course>/<course>.md` is the name of the course note (AC53).
+    for code in sorted(courses, key=str):
+        course = courses[code]
+        if not isinstance(code, str) or not code.strip() or not isinstance(course, dict):
+            continue
+        mine = sorted((n for n in course_notes if n["code"] == code),
+                      key=lambda n: (snap["courses"].get(code) != _rel(n["path"]), n["path"]))
+        if mine:
+            n = mine[0]
+            path, text = n["path"], n["text"]
+        else:
+            rec_path = snap["courses"].get(code)
+            if isinstance(rec_path, str) and rec_path and _under(tuple(rec_path.split("/")), skipped):
+                continue
+            folder = course_folder(code)
+            try:
+                fd = dirs.get((folder,), make=True)
+                path, text = (folder, free_name(fd, folder)), ""
+            except (OSError, ValueError) as e:
+                log.warning("zennotes: skipped course folder %s: %s", show((folder,)), type(e).__name__)
+                continue
+        try:
+            new = _course_text(text, code, course, path)
+        except ValueError as e:
+            log.warning("zennotes: skipped course note %s: %s", show(path), type(e).__name__)
+            continue
+        if new == text or _write(dirs, path, new, result):
+            snap["courses"][code] = _rel(path)
+
+    for it in items:
+        n = owner.get(it["id"])
+        if n is not None:
+            _update_note(dirs, n, it, records, state, foreign, marker, result)
+        elif it["id"] not in kept:
+            _new_note(dirs, it, records, item_of, marker, result)
+
+    # The note of a deleted item stays, with `mactrack_missing: true` (AC14).
+    for n in gone:
+        try:
+            new = update(n["text"], set={"mactrack_missing": True})
+        except ValueError as e:
+            log.warning("zennotes: skipped note %s: %s", show(n["path"]), type(e).__name__)
+            continue
+        if new != n["text"]:
+            _write(dirs, n["path"], new, result)
+    return True
+
+
+def _update_note(dirs, n, it, records, state, foreign, marker, result):
+    """Write the MACTrack values into the note n of the item it, and update its snapshot record."""
+    text, fields, mid = n["text"], n["fields"], n["mid"]
+    rec = records.get(mid) if state == "ok" else None
+    if not isinstance(rec, dict):
+        rec = None
+    try:
+        set_, remove = item_keys(it, marker, text)
+    except ValueError as e:
+        log.warning("zennotes: skipped note %s: %s", show(n["path"]), type(e).__name__)
+        return
+    # A note keeps the `mactrack_id` that the bridge wrote first (plan decision 5, AC12, AC30).
+    set_["mactrack_id"] = _mid_value(mid)
+    # The title rule (AC11, AC76): a title that the user changed stays.
+    if rec is not None and isinstance(rec.get("title"), str) and first(fields.get("title", [])) != rec["title"]:
+        set_.pop("title")
+    if foreign:
+        for key in SHARED_KEYS + ("title",):
+            set_.pop(key, None)
+        remove = [key for key in remove if key not in SHARED_KEYS]
+    try:
+        new = update(text, set=set_, remove=remove)
+    except ValueError as e:
+        log.warning("zennotes: skipped note %s: %s", show(n["path"]), type(e).__name__)
+        return
+    if new != text and not _write(dirs, n["path"], new, result):
+        return
+    if foreign:
+        return
+    record = rec if rec is not None else {}
+    _remember(record, it, n["path"], new, set_.get("title"))
+    records[mid] = record
+
+
+def _new_note(dirs, it, records, item_of, marker, result):
+    """Make the note of an item with no note in its course folder (AC1-AC9, AC15, AC61), and give
+    it a new snapshot record. The old records of the item go away, because their notes are gone."""
+    folder = course_folder(it.get("course"))
+    try:
+        fd = dirs.get((folder,), make=True)
+        name = free_name(fd, file_name(it.get("title"), it["id"]))
+    except (OSError, ValueError) as e:
+        log.warning("zennotes: skipped course folder %s: %s", show((folder,)), type(e).__name__)
+        return
+    set_, remove = item_keys(it, marker)
+    try:
+        text = update("", set=set_, remove=remove)
+    except ValueError as e:
+        log.warning("zennotes: skipped the note of item %d: %s", it["id"], type(e).__name__)
+        return
+    path = (folder, name)
+    if not _write(dirs, path, text, result):
+        return
+    for mid in [m for m in records if item_of(m) is it]:
+        del records[mid]
+    record = {}
+    _remember(record, it, path, text, set_["title"])
+    records[str(it["id"])] = record
