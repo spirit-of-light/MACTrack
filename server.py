@@ -616,7 +616,7 @@ def run_bridge(db, accept=False):
         create_item=lambda body: create_item(db, body),
         snapshot_path=sources.store.bridge_path(),
         marker=sources.zennotes.zn_marker(),
-        readback=config.readback, accept=accept,
+        readback=config.readback, accept=accept, course_key=course_key,
     )
 
 

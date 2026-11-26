@@ -247,6 +247,10 @@ def open_root(vault, folder):
     return fd
 
 
+class ReadOnlyError(PermissionError):
+    """write_atomic() does not replace a read-only file (spec F5)."""
+
+
 def write_atomic(dir_fd, name, text, new=False):
     """Write text (UTF-8) as the file `name` in the folder of dir_fd, through a temporary file in the
     same folder and a rename (AC20). With new, the name must be free: os.link puts the temporary file
@@ -257,8 +261,10 @@ def write_atomic(dir_fd, name, text, new=False):
     uses dir_fd for the two names, so the rename stays in the opened folder (AC97). A rename puts a
     new file at the name: it does not write through a symbolic link, and it does not change the
     other links of a hard-linked file. A symbolic link or another entry that is not a regular file at
-    the name gives an OSError before the write. On each error, the temporary file is removed and the
-    error goes to the caller. The text keeps its line ends."""
+    the name gives an OSError before the write. A regular file with no write permission for its
+    owner gives ReadOnlyError before the write: a rename can replace a read-only file, but the user
+    made the file read-only, so the bridge does not change it (spec F5). On each error, the
+    temporary file is removed and the error goes to the caller. The text keeps its line ends."""
     _check_name(name)
     if _before_write is not None:
         _before_write(dir_fd, name)
@@ -269,6 +275,8 @@ def write_atomic(dir_fd, name, text, new=False):
     else:
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EEXIST, "the name is not a regular file")
+        if not st.st_mode & stat.S_IWUSR:
+            raise ReadOnlyError(errno.EACCES, "the file is read-only")
     data = text.encode("utf-8")
     temp = f"{TEMP_PREFIX}{secrets.token_hex(8)}{TEMP_SUFFIX}"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
@@ -322,11 +330,13 @@ class ScanFile(namedtuple("ScanFile", "path st")):
         return self.path[-1]
 
 
-class Scan(namedtuple("Scan", "files skipped error")):
+class Scan(namedtuple("Scan", "files skipped error folders", defaults=((),))):
     """The result of scan(). files is the list of ScanFile in sort order. skipped is the list of the
     paths (tuples of components) of the entries that scan() did not use: a symbolic link, a folder
     above MAX_DEPTH, a folder that it could not open, and an entry that is not a file or a folder.
-    error is True above MAX_ENTRIES files and folders; then files and skipped are empty (AC101)."""
+    error is True above MAX_ENTRIES files and folders; then files and skipped are empty (AC101).
+    folders is the list of the names of the folders directly below the bridge folder that the scan
+    entered, also an empty folder (spec F5)."""
 
 
 class _TooMany(Exception):
@@ -345,7 +355,7 @@ def _lstat(dir_fd, name):
     return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
 
 
-def _walk(dir_fd, prefix, level, files, skipped, count):
+def _walk(dir_fd, prefix, level, files, skipped, count, folders=None):
     """Add the files below the folder of dir_fd (at `level`, path `prefix`) to files and skipped.
     count is a list with the number of entries that the scan visited. Raise _TooMany above
     MAX_ENTRIES, before a stat of the entry above the maximum."""
@@ -377,6 +387,8 @@ def _walk(dir_fd, prefix, level, files, skipped, count):
                 log.warning("zennotes: skipped folder %s: %s", show(path), type(e).__name__)
                 skipped.append(path)
                 continue
+            if level == 0 and folders is not None:
+                folders.append(name)
             try:
                 _walk(child, path, level + 1, files, skipped, count)
             finally:
@@ -398,14 +410,14 @@ def scan(root_fd):
     not entered, with one log line (AC100). Above MAX_ENTRIES files and folders that the walk visits,
     the scan stops with one log line and gives error True and no file (AC101). The scan reads no
     file. The caller keeps root_fd open and closes it."""
-    files, skipped = [], []
+    files, skipped, folders = [], [], []
     try:
-        _walk(root_fd, (), 0, files, skipped, [0])
+        _walk(root_fd, (), 0, files, skipped, [0], folders)
     except _TooMany:
         log.error("zennotes: more than %d files and folders in the bridge folder, no note read",
                   MAX_ENTRIES)
         return Scan([], [], True)
-    return Scan(files, skipped, False)
+    return Scan(files, skipped, False, folders)
 
 
 def _read_max(fd):
@@ -844,13 +856,14 @@ def push_mt(record, key, value):
 
 # ---- The run (spec MCT-003 AC1-AC3, AC6-AC9, AC11-AC14, AC19-AC26, AC29-AC32, AC34, AC42, AC51,
 # AC53, AC54, AC60, AC64, AC65, AC76, AC80, AC81, AC90, AC93, AC94, AC106, AC117, plan decisions 3,
-# 4, 5 and 8) ------------------------------------------------------------------------------------------
+# 4, 5 and 8; AC35-AC37, AC55, AC74, AC75, AC95, AC104, plan decision 6) -------------------------------
 #
 # A run reads the bridge folder, matches each note to an item, sends the edits of `status`, `due`,
-# `when` and `weight` from the vault to set_override(), and then writes the MACTrack values into the
-# notes. It writes a note only when its text changes (AC51). It never renames, moves or deletes a
-# note. This version of the run makes no item: this comes in a later step of the plan.
+# `when` and `weight` from the vault to set_override(), makes a manual item for each new task note
+# or event note of the user, and then writes the MACTrack values into the notes. It writes a note
+# only when its text changes (AC51). It never renames, moves or deletes a note.
 
+MAX_ADOPT = 10  # the maximum number of manual items that one run makes from notes of the user (AC95)
 SHARED_KEYS = ("status", "due", "when", "weight")  # the shared keys of an item note (spec terms)
 EDIT_KEYS = ("status", "due", "when", "weight")  # the shared keys whose vault edits the run sends
 OWNED_FOR_REMOVE = ("mactrack_id", "course", "kind")  # a removed due needs these keys in the note (AC68)
@@ -1141,6 +1154,7 @@ def _remember(record, item, path, final, title):
     the bridge wrote (when title is not None), and for each shared key the MACTrack value (push_mt(),
     AC88) and the note value. A key of the other note type goes out of the record."""
     event = is_event(item)
+    record.pop("deleted", None)
     record["path"] = _rel(path)
     record["ids"] = sorted(item.get("ids") or [item["id"]])
     record["type"] = "event" if event else "task"
@@ -1190,7 +1204,8 @@ def _oldest(notes):
 
 def _write(dirs, path, text, result, new=False):
     """Write the note at the relative path through write_atomic() in its folder. Give True on
-    success. A name that is not a regular file is a skip with one log line (AC16, AC63). A new note
+    success. A name that is not a regular file is a skip with one log line (AC16, AC63). A
+    read-only file is a skip with one log line, and not an error (spec F5). A new note
     whose name another program took after free_name() is a skip with one log line; the next run
     gives the next free name (AC61). Each other OSError is an error of the run, with one log line.
     A log line has the path and the error type only (AC41)."""
@@ -1198,6 +1213,9 @@ def _write(dirs, path, text, result, new=False):
         write_atomic(dirs.get(path[:-1]), path[-1], text, new=new)
     except FileExistsError:
         log.warning("zennotes: skipped new note %s, another program made a file at the name", show(path))
+        return False
+    except ReadOnlyError:
+        log.warning("zennotes: skipped note %s, the file is read-only", show(path))
         return False
     except OSError as e:
         if e.errno == errno.EEXIST:
@@ -1222,6 +1240,74 @@ def _course_text(text, code, course, path):
     except ValueError:
         log.warning("zennotes: course note %s, %s; the body is not changed", show(path), BAD_INFO_MARKERS)
     return head + body
+
+
+def user_item(n):
+    """True when the note n (a note of _read_notes() with no snapshot record, no adopt record and no
+    `mactrack_id` value) is a note of the user that gives a manual item (AC35, AC75): it is in a
+    folder below the bridge folder, it has no `mactrack_course` key (AC55), and it has the task
+    marker (the task tag or `page-type: task`) or `page-type: event`. A note with no marker gives no
+    item (AC74)."""
+    if len(n["path"]) < 2 or "mactrack_course" in n["fields"]:
+        return False
+    return has_task_tag(n["fields"]) or has_page_type(n["text"], "task") or has_page_type(n["text"], "event")
+
+
+def _event_kind(title):
+    """Give the kind of the manual item of an event note of the user: the first kind of EVENT_KINDS
+    that starts a word of the title, else the first kind of EVENT_KINDS. Thus the item gives an
+    event note again when it has a due (AC2)."""
+    return next((k for k in EVENT_KINDS if re.search(r"\b" + k, title, re.I)), EVENT_KINDS[0])
+
+
+def adopt_body(n):
+    """Give (body, done) for create_item() from a note of the user (AC35, AC75), or None when the
+    note gives no item.
+
+    body has `course` (the name of the first folder below the bridge folder; create_item() gives
+    course_key() of it), `title` (the `title` key, else the file name with no `.md`), `due` (from
+    `due` in a task note, from `when` in an event note, as read_due() gives it), and `weight` (a
+    number of read_number()). An event note (`page-type: event`) also gives `kind` (_event_kind()).
+    A task note gives no `kind`, so MACTrack gives the kind of the title. done is True for a task
+    note with a finished `status`. A `due`, `when` or `weight` value that the bridge cannot read, or
+    no title, gives None: the note stays as it is, so the user can correct it."""
+    fields, path = n["fields"], n["path"]
+    event = has_page_type(n["text"], "event")
+    title = clean(first(fields.get("title", []))).strip()
+    if not title:
+        title = clean(path[-1][:-len(".md")]).strip()
+    if not title:
+        return None
+    body = {"course": path[0], "title": title}
+    key = "when" if event else "due"
+    value = first(fields.get(key, []))
+    if value != "":
+        due = read_due(value, key)
+        if due is None:
+            return None
+        body["due"] = due
+    value = first(fields.get("weight", []))
+    if value != "":
+        weight = read_number(value)
+        if weight is None:
+            return None
+        body["weight"] = weight
+    if event:
+        body["kind"] = _event_kind(title)
+    return body, not event and finished(first(fields.get("status", [])))
+
+
+def _agrees(key, fields, item):
+    """True when the note value of a shared key gives the same MACTrack value as the item: the run
+    keeps such a value in an adopted note, so a time range in `when` stays (AC67)."""
+    value = _note_value(fields, key)
+    if value is None:
+        return False
+    if key == "status":
+        return finished(value) == _mt_value(item, key)
+    if key in ("due", "when"):
+        return _same(read_due(value, key), _mt_value(item, key))
+    return _same(read_number(value), _mt_value(item, key))
 
 
 def _read_notes(dirs, found, skipped):
@@ -1253,24 +1339,27 @@ def _read_notes(dirs, found, skipped):
     return notes
 
 
-def run(root, view, set_override, create_item, snapshot_path, marker, readback=True, accept=False):
+def run(root, view, set_override, create_item, snapshot_path, marker, readback=True, accept=False,
+        course_key=None):
     """Do one run of the bridge, and give a Result.
 
     root is the Config of config(). view() gives course_view() of MACTrack. set_override(item_id,
-    fields) and create_item(body) are the MACTrack callbacks; this version of the run does not call
-    create_item().
+    fields) and create_item(body) are the MACTrack callbacks; create_item() gives the id of the new
+    manual item.
     snapshot_path is the path of zennotes.json (None gives store.bridge_path()). marker is the zn
     setting of zn_marker(). readback and accept are for the edits from the vault (AC92, AC96).
+    course_key(name) gives the MACTrack course key of a folder name (server.course_key()); with
+    None, only the folder of file_name() of a course code is the folder of that course.
 
     The run opens the bridge folder (open_root()), scans it, reads each note, and matches each note
-    to an item (plan decision 5): first by the relative path of a snapshot record, then by its
-    `mactrack_id`. A note belongs to the item whose `ids` contain the `mactrack_id`, or one of the
-    ids of the snapshot record (AC12, AC13). For two or more notes of one item, the run uses only
-    the note at the snapshot path, else the older note of older(), and writes one log line for
-    each copy (AC73, spec F4). A note that the run
-    skips (AC71, AC98-AC100, AC103) keeps its snapshot record, and its item gets no second note
-    (AC105). Above MAX_ENTRIES files and folders, the run reads no note, writes no file and gives
-    error True (AC101).
+    to an item (plan decision 5): first by the relative path of a snapshot record, then by the
+    relative path of an adopt record, then by its `mactrack_id`. A note belongs to the item whose
+    `ids` contain the `mactrack_id`, or one of the ids of the snapshot record (AC12, AC13). For two
+    or more notes of one item, the run uses only the note at the snapshot path, else the older note
+    of older(), and writes one log line for each copy (AC73, spec F4). A note that the run skips
+    (AC71, AC98-AC100, AC103) keeps its snapshot record, and its item gets no second note (AC105).
+    Above MAX_ENTRIES files and folders, the run reads no note, writes no file and gives error True
+    (AC101).
 
     The edits from the vault (plan decision 4): for each note with a snapshot record, vault_edits()
     gives the edits of `status`, `due`, `when` and `weight`, and the refused `due` edits, each with
@@ -1281,6 +1370,26 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     `status` that agrees with the MACTrack `done` value (AC24, AC25), and a refused value until
     MACTrack changes (_keep()). An exception from set_override() is an error of the run: the run
     writes no note and no snapshot, so the next run reads the same edits again.
+
+    The notes of the user (plan decision 6): a note with no `mactrack_id`, no snapshot record and no
+    adopt record for its path, in a folder below the bridge folder, with the task marker or
+    `page-type: event` and with no `mactrack_course` key, gives a manual item (user_item(),
+    adopt_body(), AC35, AC55, AC74, AC75). The first folder name gives the course, so a new folder
+    gives a new course (AC75). The run makes at most MAX_ADOPT items, for the first relative paths
+    in sort order, and writes one log line with the number of the other notes; these notes do not
+    change (AC95). For each item, the run calls create_item(), then writes the snapshot file with an
+    adopt record (the relative path and the new id), and only then writes `mactrack_id`, `course`
+    and `kind` into the note. A note at a path with an adopt record never gives a second item, also
+    when the write of the note failed; a later run writes the note (AC36, AC104). An adopted note
+    keeps each shared value that gives the MACTrack value (_agrees()). A task note with a finished
+    `status` also gives a `done` override (AC94 log line). The run makes no item with the snapshot
+    state `foreign`, because it cannot record the adopt step (AC107). A deleted note does not delete
+    its item (AC37), and the run does not make the note of an adopted item again (_note_deleted(),
+    spec F5). The note of an item from a site is made again.
+
+    The course folder (spec F5): the run puts a course note or a new item note into the folder
+    whose name gives the course with course_key(), and makes a folder only when there is none
+    (_course_folders()).
 
     Then the run writes the course notes (AC8, AC53, AC54, AC80), updates the note of each item,
     makes the note of each item with no note (AC1-AC9), marks the note of a deleted item with
@@ -1304,8 +1413,9 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
         return result
     dirs = _Dirs(root_fd)
     try:
-        if _run(dirs, view, set_override, snap, state, marker, result) and state != "foreign" and (
-                state != "ok" or snap != old):
+        done = _run(dirs, view, set_override, create_item, snapshot_path, snap, state, marker, result,
+                    course_key)
+        if done and state != "foreign" and (state != "ok" or snap != old):
             try:
                 save_snapshot(snapshot_path, snap)
             except OSError as e:
@@ -1328,7 +1438,7 @@ def _view(view, result):
     return items, data.get("courses") or {}
 
 
-def _run(dirs, view, set_override, snap, state, marker, result):
+def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, marker, result, course_key=None):
     """The body of run(). Give True when the run came to its end, so the snapshot can be written."""
     found = scan(dirs.fds[()])
     if found.error:
@@ -1342,6 +1452,7 @@ def _run(dirs, view, set_override, snap, state, marker, result):
     records = snap["items"]
     skipped = set(found.skipped)
     notes = _read_notes(dirs, found, skipped)
+    folder_of = _course_folders(found.folders, skipped, course_key)
 
     # The identity of each note (plan decision 5).
     item_paths, course_paths = {}, {}
@@ -1351,7 +1462,11 @@ def _run(dirs, view, set_override, snap, state, marker, result):
     for code, path in snap["courses"].items():
         if isinstance(path, str):
             course_paths.setdefault(path, code)
-    item_notes, course_notes = [], []
+    # The adopt records: the relative path of a note of the user and the id of its manual item (AC104).
+    adopted_paths = {path: str(i) for path, i in snap["adopted"].items()
+                     if isinstance(i, int) and not isinstance(i, bool)}
+    adopted_ids = {int(i) for i in adopted_paths.values()}
+    item_notes, course_notes, user_notes = [], [], []
     for n in notes:
         rel = _rel(n["path"])
         mid = first(n["fields"].get("mactrack_id", []))
@@ -1362,13 +1477,19 @@ def _run(dirs, view, set_override, snap, state, marker, result):
         elif rel in item_paths:
             n["mid"], n["by_path"] = item_paths[rel], True
             item_notes.append(n)
+        elif rel in adopted_paths:
+            # An adopted note whose write failed: no second item, and this run writes it (AC104).
+            n["mid"], n["by_path"], n["adopted"] = adopted_paths[rel], True, True
+            item_notes.append(n)
         elif mid:
             n["mid"], n["by_path"] = mid, False
             item_notes.append(n)
         elif code:
             n["code"] = code
             course_notes.append(n)
-        # Each other note is a note of the user. This version of the run does not read it.
+        elif user_item(n):
+            user_notes.append(n)
+        # Each other note is a note of the user that gives no item (AC74). The run does not change it.
 
     def match(items, quiet):
         """Match the item notes to the items. Give (item_of, owner, gone, kept, hidden). quiet
@@ -1460,6 +1581,57 @@ def _run(dirs, view, set_override, snap, state, marker, result):
         n["edited"] = keys
         for key in keys:
             log.warning("zennotes: override from the vault: item %s, key %s", n["mid"], key)
+
+    # The notes of the user become manual items (AC35, AC75, AC95, AC104, plan decision 6). With
+    # the snapshot state `foreign`, the run cannot record the adopt step, so it makes no item (AC107).
+    ready = []
+    for n in user_notes if not foreign else ():
+        got = adopt_body(n)
+        if got is None:
+            log.warning("zennotes: no item from note %s: no title, or a due, when or weight value that MACTrack "
+                        "cannot read", show(n["path"]))
+        else:
+            ready.append((n, *got))
+    ready.sort(key=lambda r: r[0]["path"])
+    if len(ready) > MAX_ADOPT:
+        log.warning("zennotes: %d more notes of the user give no item in this run; the limit is %d items for each run",
+                    len(ready) - MAX_ADOPT, MAX_ADOPT)
+    for n, body, done in ready[:MAX_ADOPT]:
+        try:
+            new_id = create_item(body)
+        except ValueError as e:
+            log.warning("zennotes: no item from note %s: %s", show(n["path"]), type(e).__name__)
+            continue
+        except Exception as e:
+            log.error("zennotes: the item of note %s cannot be made: %s", show(n["path"]), type(e).__name__)
+            result.error = True
+            return False
+        if isinstance(new_id, bool) or not isinstance(new_id, int):
+            log.error("zennotes: the item of note %s has no id", show(n["path"]))
+            result.error = True
+            return False
+        sent = True
+        n["mid"], n["by_path"], n["adopted"] = str(new_id), True, True
+        item_notes.append(n)
+        log.warning("zennotes: new item %d from the note %s", new_id, show(n["path"]))
+        # The adopt record goes to the file before the run writes the note (AC104, risk R9).
+        snap["adopted"][_rel(n["path"])] = new_id
+        try:
+            save_snapshot(snapshot_path, snap)
+        except OSError as e:
+            # The note write gives the note its `mactrack_id`, so the next run makes no second
+            # item. The run makes no more items, because it cannot record them.
+            log.error("zennotes: the snapshot file not written: %s", type(e).__name__)
+            result.error = True
+            break
+        if done:
+            try:
+                set_override(new_id, {"done": True})
+            except Exception as e:
+                log.error("zennotes: the override of item %d cannot be recorded: %s", new_id, type(e).__name__)
+                result.error = True
+                return False
+            log.warning("zennotes: override from the vault: item %d, key status", new_id)
     if sent:
         got = _view(view, result)
         if got is None:
@@ -1482,12 +1654,12 @@ def _run(dirs, view, set_override, snap, state, marker, result):
             rec_path = snap["courses"].get(code)
             if isinstance(rec_path, str) and rec_path and _under(tuple(rec_path.split("/")), skipped):
                 continue
-            folder = course_folder(code)
-            if (folder,) in skipped:
+            folder = folder_of(code)
+            if folder is None:
                 continue  # the scan wrote the one log line of the link (AC16, AC63)
             try:
                 fd = dirs.get((folder,), make=True)
-                path, text = (folder, free_name(fd, folder)), ""
+                path, text = (folder, free_name(fd, course_folder(code))), ""
             except (OSError, ValueError) as e:
                 log.warning("zennotes: skipped course folder %s: %s", show((folder,)), type(e).__name__)
                 continue
@@ -1507,8 +1679,10 @@ def _run(dirs, view, set_override, snap, state, marker, result):
             pass  # the run wrote the one log line of the skip (AC105)
         elif it["id"] in hidden:
             log.warning("zennotes: no new note for item %d, its note can be in a skipped entry", it["id"])
+        elif adopted_ids.intersection(it.get("ids") or [it["id"]]):
+            _note_deleted(it, records, item_of)
         else:
-            _new_note(dirs, it, records, item_of, marker, result, skipped)
+            _new_note(dirs, it, records, item_of, marker, result, folder_of)
 
     # The note of a deleted item stays, with `mactrack_missing: true` (AC14).
     for n in gone:
@@ -1545,6 +1719,13 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
             if key in _shared_keys(is_event(it)) and _keep(key, n, it, rec):
                 set_.pop(key, None)
                 remove = [k for k in remove if k != key]
+    # An adopted note of the user keeps each shared value that gives the MACTrack value, for
+    # example a time range in `when` (plan decision 6).
+    if rec is None and n.get("adopted") and not foreign:
+        for key in _shared_keys(is_event(it)):
+            if _agrees(key, fields, it):
+                set_.pop(key, None)
+                remove = [k for k in remove if k != key]
     if foreign:
         for key in SHARED_KEYS + ("title",):
             set_.pop(key, None)
@@ -1563,15 +1744,59 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
     records[mid] = record
 
 
-def _new_note(dirs, it, records, item_of, marker, result, skipped):
+def _note_deleted(it, records, item_of):
+    """The user deleted the note of an item that came from a note of the user (an adopt record).
+    The run makes no new note: the item stays in MACTrack, and its snapshot record gets `deleted`,
+    so later runs do not make the note again. One log line the first time (spec F5). A note with the
+    `mactrack_id` of the item matches it again, and _remember() then removes `deleted`."""
+    mids = [m for m in records if item_of(m) is it] or [str(it["id"])]
+    if not any(isinstance(records.get(m), dict) and records[m].get("deleted") for m in mids):
+        log.warning("zennotes: no new note for item %d, the user deleted the note of this item", it["id"])
+    for m in mids:
+        if not isinstance(records.get(m), dict):
+            records[m] = {}
+        records[m]["deleted"] = True
+
+
+def _course_folders(folders, skipped, course_key):
+    """Give folder_of(code): the name of the folder of a course below the bridge folder (spec F5).
+
+    The folder of a course is the first folder in sort order, directly below the bridge folder,
+    whose name gives the course code with course_key(). With two or more such folders, there is one
+    log line. With no such folder, it is course_folder(code), and the run makes it. A folder that the
+    scan skipped (a symbolic link, or a folder that it could not open) gives None: the run writes no
+    note for the course, and the scan wrote the log line (AC16, AC63). The result of each code stays
+    for the run, so the run makes no second folder for a course."""
+    names = sorted(set(folders) | {p[0] for p in skipped if len(p) == 1})
+    chosen = {}
+
+    def folder_of(code):
+        if code in chosen:
+            return chosen[code]
+        own = course_folder(code)
+        if course_key is not None and isinstance(code, str):
+            same = [n for n in names if course_key(n) == code]
+        else:
+            same = [n for n in names if n == own]
+        if len(same) > 1:
+            log.warning("zennotes: %d folders give the same course; the run uses the folder %s",
+                        len(same), show((same[0],)))
+        folder = same[0] if same else own
+        chosen[code] = None if (folder,) in skipped else folder
+        return chosen[code]
+    return folder_of
+
+
+def _new_note(dirs, it, records, item_of, marker, result, folder_of):
     """Make the note of an item with no note in its course folder (AC1-AC9, AC15, AC61), and give
     it a new snapshot record. The old records of the item go away, because their notes are gone.
 
-    A course folder that the scan skipped (a symbolic link, or a folder that it could not open) gets
-    no note and no second log line (AC16, AC63). free_name() gives a name that no entry has, so the
-    new note never goes over a file that the bridge did not make or through a link (AC61)."""
-    folder = course_folder(it.get("course"))
-    if (folder,) in skipped:
+    folder_of() gives the course folder (spec F5). A course folder that the scan skipped (a
+    symbolic link, or a folder that it could not open) gets no note and no second log line (AC16,
+    AC63). free_name() gives a name that no entry has, so the new note never goes over a file that
+    the bridge did not make or through a link (AC61)."""
+    folder = folder_of(it.get("course"))
+    if folder is None:
         return
     try:
         fd = dirs.get((folder,), make=True)

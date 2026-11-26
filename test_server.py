@@ -4,6 +4,7 @@ Plain `assert` functions named test_*; the runner below calls each one,
 prints `FAIL <name>: <exception>` per failure and exits 1 if any fail.
 """
 import atexit
+import errno
 import io
 import json
 import os
@@ -9186,7 +9187,11 @@ def test_bridge_run_dir_swap():
             assert result.error is False, (first, log.text())
             assert all(w.startswith("MATH 1ZA3-moved/") for w in result.written), (first, result.written)
             assert md_files(moved) == sorted(n for n in md_files(moved) if "Quiz 9" not in n), md_files(moved)
-            assert len(log.records) == 1 and "'MATH 1ZA3'" in log.text(), (first, log.text())
+            # spec F5: `MATH 1ZA3-moved` also gives the course MATH 1ZA3, so a second line names the
+            # folder in sort order first, the link, which stays skipped.
+            assert [r.getMessage() for r in log.records] == [
+                "zennotes: skipped symbolic link 'MATH 1ZA3'",
+                "zennotes: 2 folders give the same course; the run uses the folder 'MATH 1ZA3'"], (first, log.text())
             assert tree_state(outside) == before, first
 
 
@@ -10585,6 +10590,354 @@ def test_bridge_repeat_notes():
         assert (one["due"], one["repeat"]) == (["2026-12-15"], ["weekly"]), one
         assert note_fields(event_note(b, 1))["when"] == ["2026-12-16T18:00"]
         assert all_overrides(b) == {}
+
+
+# ---- MCT-003 Step 15: notes that the user makes ------------------------------------------------------
+
+NEW_ITEM_LINE = "new item"
+LIMIT_LINE = "more notes of the user give no item"
+
+
+def manual_rows(b):
+    """Give {id: (course, title)} of the manual rows in the database of bridge_env() b."""
+    c = sqlite3.connect(b.db)
+    try:
+        return {i: (course, title) for i, course, title in
+                c.execute("SELECT id, course, title FROM items WHERE source = 'manual'")}
+    finally:
+        c.close()
+
+
+def user_note(path, text):
+    """Write a note as the user makes it, and give its path."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(text.encode("utf-8"))
+    return p
+
+
+# MCT-003 AC35, AC36 — a note that the user makes in a course folder, with the task tag,
+# `page-type: task` or `page-type: event`, gives one manual item in that course with the title, the
+# due (`due` or `when`) and the weight of the note; the note gets `mactrack_id`, `course` and `kind`
+# and keeps its values and its body; a second run makes no second item
+def test_bridge_user_note_becomes_item():
+    from sources import zennotes as zn
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        tagged = user_note(folder / "Tagged.md", "---\ntags: [task]\ntitle: fake-set 4\ndue: 2026-12-03T09:00\n"
+                                                 "weight: 5\n---\nfake-body\n")
+        typed = user_note(folder / "Typed.md", "---\npage-type: task\ndue: 2026-12-04\n---\n")
+        event = user_note(folder / "Event.md", "---\npage-type: event\ntitle: fake-midterm review\n"
+                                               "when: 2026-12-05T18:00-20:00\nweight: 2.5\n---\n")
+        done = user_note(folder / "Done.md", "---\ntags: [reading, task]\ntitle: fake-done\nstatus: Done\n---\n")
+        with capture_log() as log:
+            result = b.run()
+        assert result.error is False, log.text()
+        rows = manual_rows(b)
+        assert len(rows) == 4, rows
+        by_title = {title: i for i, (course, title) in rows.items()}
+        assert {course for course, _ in rows.values()} == {"MATH 1ZA3"}, rows
+        assert set(by_title) == {"fake-set 4", "Typed", "fake-midterm review", "fake-done"}, rows
+        one = view_item(b, by_title["fake-set 4"])
+        assert (one["due"], one["weight"], one["kind"]) == ("2026-12-03T09:00", 5, "other") and not one["done"], one
+        assert zn.local_due(one["due"]) == "2026-12-03T09:00"
+        two = view_item(b, by_title["Typed"])
+        assert (two["due"], two["weight"]) == ("2026-12-04", None), two
+        three = view_item(b, by_title["fake-midterm review"])
+        assert (three["due"], three["weight"], three["kind"]) == ("2026-12-05T18:00", 2.5, "midterm"), three
+        assert zn.is_event(three)
+        four = view_item(b, by_title["fake-done"])
+        assert four["done"] is True and four["due"] is None, four
+        assert db_overrides(b, four["id"])["done"]["origin"] == "zennotes"
+        # The notes get the owned keys and keep the user values, the marker and the body.
+        f = note_fields(tagged)
+        assert f["mactrack_id"] == [str(one["id"])] and f["course"] == ["MATH 1ZA3"] and f["kind"] == ["other"], f
+        assert (f["title"], f["due"], f["weight"], f["tags"]) == (["fake-set 4"], ["2026-12-03T09:00"], ["5"], ["task"])
+        assert tagged.read_text().endswith("---\nfake-body\n")
+        f = note_fields(typed)
+        assert (f["mactrack_id"], f["title"], f["page-type"], f["due"]) == ([str(two["id"])], ["Typed"], ["task"],
+                                                                         ["2026-12-04"]), f
+        f = note_fields(event)
+        assert (f["mactrack_id"], f["kind"], f["page-type"], f["when"]) == (
+            [str(three["id"])], ["midterm"], ["event"], ["2026-12-05T18:00-20:00"]), f
+        assert "status" not in f and "due" not in f, f
+        f = note_fields(done)
+        assert (f["mactrack_id"], f["status"], f["tags"]) == ([str(four["id"])], ["Done"], ["reading", "task"]), f
+        # The snapshot has an adopt record for each note.
+        adopted = b.snap()["adopted"]
+        assert adopted == {"MATH 1ZA3/Tagged.md": one["id"], "MATH 1ZA3/Typed.md": two["id"],
+                           "MATH 1ZA3/Event.md": three["id"], "MATH 1ZA3/Done.md": four["id"]}, adopted
+        # One log line for each new item, with its id and the path, and no note value.
+        lines = log_lines(log, NEW_ITEM_LINE)
+        assert len(lines) == 4 and f"zennotes: new item {one['id']} from the note 'MATH 1ZA3/Tagged.md'" in lines, lines
+        assert "fake" not in log.text(), log.text()
+        # AC36: a second run makes no second item, sends nothing and writes nothing.
+        with record_callbacks() as cb, capture_log() as log:
+            result = b.run()
+        assert result.error is False and result.written == [], result.written
+        assert cb.created == [] and cb.overrides == [] and log_lines(log, NEW_ITEM_LINE) == []
+        assert len(manual_rows(b)) == 4
+
+
+# MCT-003 AC37, spec F5 (AC123, AC124) — the user deletes the note of an adopted item; the run keeps
+# the item, makes no second manual item and does not make the note again, with one log line the
+# first time; the note of an item from a site is made again; a new note with the `mactrack_id` of
+# the adopted item matches it again
+DELETED_LINE = "the user deleted the note"
+
+
+def test_bridge_user_note_deleted():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        note = user_note(folder / "Mine.md", "---\ntags: [task]\ntitle: fake-mine\n---\n")
+        with capture_log():
+            assert b.run().error is False
+        rows = manual_rows(b)
+        assert list(rows.values()) == [("MATH 1ZA3", "fake-mine")], rows
+        mine = next(iter(rows))
+        note.unlink()
+        (folder / "Quiz 1.md").unlink()
+        with capture_log() as log:
+            assert b.run().error is False
+        assert manual_rows(b) == rows
+        item = view_item(b, mine)
+        assert item["title"] == "fake-mine" and not item.get("missing"), item
+        assert md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"], md_files(b.bridge)
+        assert log_lines(log, DELETED_LINE) == [
+            f"zennotes: no new note for item {mine}, the user deleted the note of this item"], log.text()
+        assert b.snap()["items"][str(mine)]["deleted"] is True
+        # A later run does not make the note again, and writes no second line.
+        with capture_log() as log:
+            assert b.run().written == []
+        assert log_lines(log, DELETED_LINE) == [] and md_files(b.bridge) == [
+            "MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"]
+        # A new marked note with the `mactrack_id` of the item matches it again: no new item.
+        again = user_note(folder / "Back.md", f"---\ntags: [task]\nmactrack_id: {mine}\ntitle: fake-mine\n---\n")
+        with capture_log() as log:
+            assert b.run().error is False
+        assert manual_rows(b) == rows and log_lines(log, NEW_ITEM_LINE) == []
+        assert note_fields(again)["course"] == ["MATH 1ZA3"]
+        record = b.snap()["items"][str(mine)]
+        assert "deleted" not in record and record["path"] == "MATH 1ZA3/Back.md", record
+
+
+# MCT-003 AC55 — a course note (`mactrack_course`, no `mactrack_id`) gives no manual item, also
+# with a task marker or `page-type: event`, and also in a new folder
+def test_bridge_course_note_not_item():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        course = b.bridge / "MATH 1ZA3" / "MATH 1ZA3.md"
+        edit_note(course, tags=["task"])
+        user_note(b.bridge / "MATH 1ZA3" / "Other.md", "---\nmactrack_course: MATH 1ZA3\ntags: [task]\n---\n")
+        user_note(b.bridge / "PHYS 1D03" / "PHYS 1D03.md", "---\nmactrack_course: PHYS 1D03\npage-type: event\n"
+                                                          "when: 2026-12-05\n---\n")
+        user_note(b.bridge / "PHYS 1D03" / "Empty.md", "---\nmactrack_course:\npage-type: task\n---\n")
+        with record_callbacks() as cb, capture_log():
+            assert b.run().error is False
+        assert cb.created == [] and manual_rows(b) == {}, cb.created
+
+
+# MCT-003 AC74 — a note of the user with no task marker and no `page-type: event` gives no item, and
+# the run does not change it; a marked note directly in the bridge folder is in no course folder
+def test_bridge_plain_note_ignored():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        notes = [
+            user_note(folder / "Plain.md", "fake-text with no frontmatter\n"),
+            user_note(folder / "Keys.md", "---\ntitle: fake-keys\ndue: 2026-12-03\nweight: 5\n---\n"),
+            user_note(folder / "Tags.md", "---\ntags: [reading, tasks]\n---\n"),
+            user_note(folder / "Project.md", "---\npage-type: project\n---\n"),
+            user_note(folder / "Upper.md", "---\nPage-Type: task\n---\n"),
+            user_note(folder / "Sub" / "Deep.md", "---\ntitle: fake-deep\n---\n"),
+            user_note(b.bridge / "Top.md", "---\ntags: [task]\ntitle: fake-top\n---\n"),
+        ]
+        before = {p: p.read_bytes() for p in notes}
+        with record_callbacks() as cb, capture_log() as log:
+            assert b.run().error is False
+        assert cb.created == [] and manual_rows(b) == {}, cb.created
+        assert {p: p.read_bytes() for p in notes} == before
+        assert "fake" not in log.text(), log.text()
+
+
+# MCT-003 AC75, spec F5 (AC125, AC126) — a note as in AC35 in a new folder below the bridge folder
+# gives a manual item whose course is course_key() of the folder name; the course note and a later
+# synced item of that course go into that folder, and the run makes no second folder for the course
+def test_bridge_new_course_folder():
+    import server
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        phys = user_note(b.bridge / "PHYS 1D03" / "Lab report.md", "---\ntags: [task]\ndue: 2026-12-08\n---\n")
+        chem = user_note(b.bridge / "chem_1a03 winter" / "Sub" / "Quiz.md", "---\npage-type: task\n---\n")
+        with capture_log():
+            assert b.run().error is False
+        rows = manual_rows(b)
+        assert sorted(rows.values()) == [("CHEM 1A03", "Quiz"), ("PHYS 1D03", "Lab report")], rows
+        assert server.course_key("chem_1a03 winter") == "CHEM 1A03"
+        courses = server.course_view(str(b.db))["courses"]
+        assert {"PHYS 1D03", "CHEM 1A03"} <= set(courses), sorted(courses)
+        assert note_fields(phys)["course"] == ["PHYS 1D03"] and note_fields(chem)["course"] == ["CHEM 1A03"]
+        assert note_fields(b.bridge / "PHYS 1D03" / "PHYS 1D03.md")["mactrack_course"] == ["PHYS 1D03"]
+        assert note_fields(b.bridge / "chem_1a03 winter" / "CHEM 1A03.md")["mactrack_course"] == ["CHEM 1A03"]
+        assert sorted(p.name for p in b.bridge.iterdir()) == ["MATH 1ZA3", "PHYS 1D03", "chem_1a03 winter"]
+        # A later synced item of the course goes into the same folder.
+        b.ingest("avenue", BR_ITEMS[:1] + [{"source_id": "c1", "course": "CHEM_1A03_x_2269", "title": "Lab 4"}])
+        with capture_log():
+            assert b.run().error is False
+        assert note_fields(b.bridge / "chem_1a03 winter" / "Lab 4.md")["course"] == ["CHEM 1A03"]
+        assert sorted(p.name for p in b.bridge.iterdir()) == ["MATH 1ZA3", "PHYS 1D03", "chem_1a03 winter"]
+        assert len(manual_rows(b)) == 2
+
+
+# spec F5 (AC126, AC127) — two folders give one course: the run uses the first in sort order, writes
+# one log line and makes no third folder; a course folder that is a symbolic link stays skipped
+def test_bridge_course_folder_choice():
+    with bridge_env() as b:
+        user_note(b.bridge / "chem_1a03 winter" / "Quiz.md", "---\npage-type: task\n---\n")
+        (b.bridge / "CHEM 1A03 notes").mkdir(parents=True)
+        b.ingest("avenue", [{"source_id": "c1", "course": "CHEM_1A03_x_2269", "title": "Lab 4"}])
+        with capture_log() as log:
+            assert b.run().error is False
+        assert sorted(p.name for p in b.bridge.iterdir()) == ["CHEM 1A03 notes", "chem_1a03 winter"]
+        assert md_files(b.bridge) == ["CHEM 1A03 notes/CHEM 1A03.md", "CHEM 1A03 notes/Lab 4.md",
+                                      "chem_1a03 winter/Quiz.md"], md_files(b.bridge)
+        lines = log_lines(log, "folders give the same course")
+        assert lines == ["zennotes: 2 folders give the same course; the run uses the folder 'CHEM 1A03 notes'"], lines
+    outside = Path(tempfile.mkdtemp(prefix="bridge-outside-", dir=TEST_HOME))
+    with bridge_env() as b:
+        b.bridge.mkdir(parents=True)
+        (b.bridge / "CHEM 1A03 link").symlink_to(outside)
+        b.ingest("avenue", [{"source_id": "c1", "course": "CHEM_1A03_x_2269", "title": "Lab 4"}])
+        with capture_log() as log:
+            assert b.run().error is False
+        assert sorted(p.name for p in b.bridge.iterdir()) == ["CHEM 1A03 link"]
+        assert list(outside.iterdir()) == []
+        assert len(log_lines(log, "symbolic link")) == 1, log.text()
+
+
+# MCT-003 AC95 — 12 notes of the user give 10 items in one run, for the first 10 relative paths in
+# sort order; one log line has the number 2; the other two notes stay byte for byte; the next run
+# makes the other 2 items
+def test_bridge_user_note_limit():
+    from sources import zennotes as zn
+
+    assert zn.MAX_ADOPT == 10
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        names = [f"N{n:02d}" for n in range(1, 13)]
+        # The notes are made in reverse order, and in two folders, so that only the sort order of
+        # the relative paths gives the first 10.
+        paths = {}
+        for name in reversed(names):
+            folder = "MATH 1ZA3" if name < "N07" else "PHYS 1D03"
+            paths[name] = user_note(b.bridge / folder / f"{name}.md", f"---\ntags: [task]\ntitle: {name}\n---\n")
+        rest = {name: paths[name].read_bytes() for name in ("N11", "N12")}
+        with capture_log() as log:
+            assert b.run().error is False
+        assert sorted(t for _, t in manual_rows(b).values()) == names[:10]
+        lines = log_lines(log, LIMIT_LINE)
+        assert lines == ["zennotes: 2 more notes of the user give no item in this run; the limit is 10 items for "
+                         "each run"], log.text()
+        assert {name: paths[name].read_bytes() for name in rest} == rest
+        assert len(log_lines(log, NEW_ITEM_LINE)) == 10
+        with capture_log() as log:
+            assert b.run().error is False
+        assert sorted(t for _, t in manual_rows(b).values()) == names
+        assert log_lines(log, LIMIT_LINE) == [] and len(log_lines(log, NEW_ITEM_LINE)) == 2, log.text()
+        assert all("mactrack_id" in note_fields(p) for p in paths.values())
+
+
+# MCT-003 AC104, risk R9 — the adopt record is in zennotes.json before the run writes the note;
+# a note write that fails with an error gives no second item in later runs, and a later run writes
+# `mactrack_id` into the note when it can be written
+def test_bridge_adopt_write_fails():
+    from sources import zennotes as zn
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        note = user_note(b.bridge / "MATH 1ZA3" / "Mine.md", "---\ntags: [task]\ntitle: fake-mine\nweight: 4\n---\n")
+        data = note.read_bytes()
+        seen = []
+
+        def hook(dir_fd, name):
+            if name == "Mine.md":
+                seen.append(b.snap()["adopted"].get("MATH 1ZA3/Mine.md"))
+                raise OSError(errno.EIO, "fake-write error")
+        with replace_attr(zn, "_before_write", hook), capture_log() as log:
+            result = b.run()
+        assert result.error is True
+        rows = manual_rows(b)
+        assert list(rows.values()) == [("MATH 1ZA3", "fake-mine")], rows
+        new_id = next(iter(rows))
+        # The snapshot on disk had the record when the run tried the note write.
+        assert seen == [new_id], seen
+        assert b.snap()["adopted"] == {"MATH 1ZA3/Mine.md": new_id}
+        assert note.read_bytes() == data
+        assert log_lines(log, "not written") == ["zennotes: note 'MATH 1ZA3/Mine.md' not written: OSError"], log.text()
+        assert "fake" not in log.text(), log.text()
+        # The next run, with the same error, makes no second item.
+        with replace_attr(zn, "_before_write", hook), capture_log() as log:
+            assert b.run().error is True
+        assert manual_rows(b) == rows and note.read_bytes() == data and len(seen) == 2
+        assert log_lines(log, NEW_ITEM_LINE) == []
+        # Without the error, the next run writes the note.
+        with capture_log():
+            assert b.run().error is False
+        assert manual_rows(b) == rows
+        f = note_fields(note)
+        assert (f["mactrack_id"], f["course"], f["title"], f["weight"]) == (
+            [str(new_id)], ["MATH 1ZA3"], ["fake-mine"], ["4"]), f
+        assert view_item(b, new_id)["weight"] == 4
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.created == [] and manual_rows(b) == rows
+
+
+# spec F5 (AC122) — the run does not replace a read-only note: one log line with the path, no
+# error, the note byte for byte, and the snapshot keeps its record; an adopted read-only note of the
+# user gives one item only
+def test_bridge_read_only_note_skipped():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        quiz = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+        mine = user_note(b.bridge / "MATH 1ZA3" / "Mine.md", "---\ntags: [task]\ntitle: fake-mine\n---\n")
+        record = b.snap()["items"][str(b.ids()["q1"])]
+        data = {p: p.read_bytes() for p in (quiz, mine)}
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=11)])
+        quiz.chmod(0o444)
+        mine.chmod(0o444)
+        try:
+            for n in range(2):
+                with capture_log() as log:
+                    result = b.run()
+                assert result.error is False, log.text()
+                assert {p: p.read_bytes() for p in data} == data
+                lines = log_lines(log, "read-only")
+                assert sorted(lines) == ["zennotes: skipped note 'MATH 1ZA3/Mine.md', the file is read-only",
+                                         "zennotes: skipped note 'MATH 1ZA3/Quiz 1.md', the file is read-only"], lines
+                assert [r for r in log.records if r.levelname == "ERROR"] == [], log.text()
+                assert "fake" not in log.text(), log.text()
+                assert b.snap()["items"][str(b.ids()["q1"])] == record
+                assert list(manual_rows(b).values()) == [("MATH 1ZA3", "fake-mine")]
+        finally:
+            quiz.chmod(0o644)
+            mine.chmod(0o644)
+        with capture_log():
+            assert b.run().error is False
+        assert note_fields(quiz)["weight"] == ["11"]
+        assert note_fields(mine)["mactrack_id"] == [str(next(iter(manual_rows(b))))]
 
 
 if __name__ == "__main__":
