@@ -11813,6 +11813,23 @@ def test_bridge_reused_id():
         assert own.read_bytes() == before and note_fields(other)["title"] == ["Other lab"]
 
 
+# MCT-003 review fix 4 (AC20) — a run that writes an existing note keeps the permission bits of the
+# note, as zn writeFileAtomic() does: a note with mode 0600 or 0640 keeps that mode
+def test_bridge_write_keeps_mode():
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:2])
+        assert b.run().error is False
+        for n, mode in ((1, 0o600), (2, 0o640)):
+            os.chmod(task_note(b, n), mode)
+        b.ingest("avenue", [dict(t, weight=5) for t in BR_TASKS[:2]])
+        result = b.run()
+        assert result.error is False and len(result.written) == 2, result.written
+        for n, mode in ((1, 0o600), (2, 0o640)):
+            assert note_fields(task_note(b, n))["weight"] == ["5"], n
+            got = os.stat(task_note(b, n)).st_mode & 0o7777
+            assert got == mode, (n, oct(got))
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

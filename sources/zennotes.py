@@ -266,25 +266,32 @@ def write_atomic(dir_fd, name, text, new=False):
     other links of a hard-linked file. A symbolic link or another entry that is not a regular file at
     the name gives an OSError before the write. A regular file with no write permission for its
     owner gives ReadOnlyError before the write: a rename can replace a read-only file, but the user
-    made the file read-only, so the bridge does not change it (spec F5). On each error, the
+    made the file read-only, so the bridge does not change it (spec F5). The new file of an existing
+name gets the permission bits of the old file, so a note with mode 0600 keeps it. On each error, the
     temporary file is removed and the error goes to the caller. The text keeps its line ends."""
     _check_name(name)
     if _before_write is not None:
         _before_write(dir_fd, name)
+    mode = None  # a new file gets 0666 less the umask
     try:
         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         pass
     else:
+        # The new file keeps the permission bits of the old file, as zn writeFileAtomic() does.
+        mode = stat.S_IMODE(st.st_mode) & 0o777
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EEXIST, "the name is not a regular file")
         if not st.st_mode & stat.S_IWUSR:
             raise ReadOnlyError(errno.EACCES, "the file is read-only")
     data = text.encode("utf-8")
     temp = f"{TEMP_PREFIX}{secrets.token_hex(8)}{TEMP_SUFFIX}"
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o666 if mode is None else mode, dir_fd=dir_fd)
     try:
         try:
+            if mode is not None:
+                os.fchmod(fd, mode)  # the umask does not change the mode of the old file
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view):]
