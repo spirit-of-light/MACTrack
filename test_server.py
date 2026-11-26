@@ -9211,6 +9211,381 @@ def test_bridge_vault_through_link():
         assert os.readlink(base / "link") == str(base / "real") and sorted(os.listdir(base)) == ["link", "real"]
 
 
+# MCT-003 AC57, AC58 — an item that becomes an event (a due arrives for an exam, or the kind
+# changes) and an event that becomes a task change the note type in place; the body, the other
+# tags and the keys of the user stay
+def test_bridge_type_switch():
+    import server
+    from sources import frontmatter as fm
+
+    def user_parts(path):
+        text = Path(path).read_text(encoding="utf-8")
+        lines = [ln for ln in fm.split(text)[0] if ln.startswith("priority:")]
+        return lines, fm.split(text)[1]
+
+    with local_zone("EST5"), bridge_env() as b:
+        exam = {"source_id": "x1", "course": BR_COURSE, "title": "Exam 2"}
+        b.ingest("avenue", [exam])
+        assert b.run().error is False
+        files = md_files(b.bridge)
+        note = b.bridge / "MATH 1ZA3" / "Exam 2.md"
+        fields = note_fields(note)
+        assert fields["tags"] == ["task"] and fields["status"] == ["open"] and "page-type" not in fields, fields
+        edit_note(note, tags=["task", "study"], priority="high")
+        with open(note, "a", encoding="utf-8") as f:
+            f.write("# My plan\n\nRead chapter 4.\n")
+        user = user_parts(note)
+        assert user[0] == ["priority: high"] and "Read chapter 4." in user[1], user
+        mid = str(b.ids()["x1"])
+
+        # AC57: a due arrives for the exam.
+        b.ingest("avenue", [dict(exam, due="2026-12-10T09:00:00-05:00")])
+        assert b.run().error is False
+        fields = note_fields(note)
+        assert fields["page-type"] == ["event"] and fields["when"] == ["2026-12-10T09:00"], fields
+        assert "status" not in fields and "due" not in fields and fields["tags"] == ["study"], fields
+        assert fields["mactrack_id"] == [mid] and user_parts(note) == user and md_files(b.bridge) == files
+        record = b.snap()["items"][mid]
+        assert record["type"] == "event" and set(record["keys"]) == {"when", "weight"}, record
+
+        # AC58: the due goes away, so the event is a task again (an ingest updates only the keys
+        # that it sends).
+        b.ingest("avenue", [dict(exam, due=None)])
+        assert b.run().error is False
+        fields = note_fields(note)
+        assert fields["tags"] == ["study", "task"] and fields["status"] == ["open"], fields
+        assert "page-type" not in fields and "when" not in fields and "due" not in fields, fields
+        assert user_parts(note) == user and md_files(b.bridge) == files
+        record = b.snap()["items"][mid]
+        assert record["type"] == "task" and set(record["keys"]) == {"status", "due", "weight"}, record
+
+    # A change of the kind, with the zn setting `page-type`: the marker is a `page-type` value.
+    with local_zone("EST5"), bridge_env(marker="page-type") as b:
+        quiz = {"source_id": "q5", "course": BR_COURSE, "title": "Quiz 5", "due": "2026-12-11T10:00:00-05:00"}
+        b.ingest("avenue", [quiz])
+        assert b.run().error is False
+        files = md_files(b.bridge)
+        note = b.bridge / "MATH 1ZA3" / "Quiz 5.md"
+        edit_note(note, priority="high")
+        with open(note, "a", encoding="utf-8") as f:
+            f.write("Bring a calculator.\n")
+        user = user_parts(note)
+        assert note_fields(note)["page-type"] == ["task"]
+        qid = b.ids()["q5"]
+        assert server.set_override(str(b.db), qid, {"kind": "midterm"}) is True
+        assert b.run().error is False
+        fields = note_fields(note)
+        assert fields["page-type"] == ["event"] and fields["when"] == ["2026-12-11T10:00"], fields
+        assert fields["kind"] == ["midterm"] and "status" not in fields and "due" not in fields, fields
+        assert "tags" not in fields and user_parts(note) == user and md_files(b.bridge) == files
+        assert server.set_override(str(b.db), qid, {"kind": "quiz"}) is True
+        assert b.run().error is False
+        fields = note_fields(note)
+        assert fields["page-type"] == ["task"] and fields["status"] == ["open"], fields
+        assert fields["due"] == ["2026-12-11T10:00"] and "when" not in fields and "tags" not in fields, fields
+        assert user_parts(note) == user and md_files(b.bridge) == files
+
+
+# MCT-003 AC72 — a task note keeps its marker when the zn setting task_note_marker changes; a task
+# note that a run makes after the change has the new marker
+def test_bridge_marker_kept():
+    with local_zone("EST5"), bridge_env(marker="tag") as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        old = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+        assert note_fields(old)["tags"] == ["task"]
+        (b.config / "config.toml").write_text('[terminal]\ntask_note_marker = "page-type"\n')
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=11), BR_ITEMS[3]])
+        assert b.run().error is False
+        fields = note_fields(old)
+        assert fields["tags"] == ["task"] and "page-type" not in fields and fields["weight"] == ["11"], fields
+        fields = note_fields(b.bridge / "MATH 1ZA3" / "Lab 2.md")
+        assert fields["page-type"] == ["task"] and "tags" not in fields, fields
+        # The setting back to `tag`: the `page-type: task` note keeps its marker too.
+        (b.config / "config.toml").write_text('[terminal]\ntask_note_marker = "tag"\n')
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=12), dict(BR_ITEMS[3], weight=3)])
+        assert b.run().error is False
+        fields = note_fields(b.bridge / "MATH 1ZA3" / "Lab 2.md")
+        assert fields["page-type"] == ["task"] and "tags" not in fields and fields["weight"] == ["3"], fields
+        assert note_fields(old)["tags"] == ["task"] and "page-type" not in note_fields(old)
+
+
+# MCT-003 AC73 — for two notes with one `mactrack_id` and no note at the snapshot path, the run
+# reads and writes only the older note (the earlier creation time, else the earlier mtime), the
+# copy stays byte for byte, and the log has one line for the copy; older() is also tested with
+# fake stat results (the snapshot-path rule of F4 is in test_bridge_copy_snapshot_path)
+def test_bridge_duplicate_id():
+    import types
+
+    from sources import zennotes as zn
+
+    def st(mtime, birth=None):
+        values = {"st_mtime_ns": mtime}
+        if birth is not None:
+            values["st_birthtime"] = birth
+        return types.SimpleNamespace(**values)
+
+    # The creation time decides, also against the mtime.
+    assert zn.older(st(9, 1.0), st(1, 2.0)) is True and zn.older(st(1, 2.0), st(9, 1.0)) is False
+    # No creation time on one file or on the two files, a creation time of 0, or the same creation
+    # time: the mtime decides.
+    for a, b in ((st(1), st(2)), (st(1, 5.0), st(2)), (st(1), st(2, 0.5)), (st(1, 0), st(2, 0)),
+                 (st(1, 3.0), st(2, 3.0))):
+        assert zn.older(a, b) is True and zn.older(b, a) is False, (a, b)
+    # The same times: neither file is older.
+    assert zn.older(st(4, 2.0), st(4, 2.0)) is False and zn.older(st(4), st(4)) is False
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        note, copy = folder / "Quiz 1.md", folder / "A copy.md"
+        time.sleep(0.05)  # a later creation time and mtime for the copy on each file system
+        shutil.copyfile(note, copy)
+        assert zn.older(os.stat(note), os.stat(copy)) is True
+        copied = tree_state(folder)["A copy.md"]
+        # With no snapshot, the copy is the first path in sort order; the older note wins.
+        b.snapshot.unlink()
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=11)])
+        with capture_log() as log:
+            result = b.run()
+        assert result.error is False and result.written == ["MATH 1ZA3/Quiz 1.md"], result.written
+        assert note_fields(note)["weight"] == ["11"] and tree_state(folder)["A copy.md"] == copied
+        assert len(log.records) == 1 and "'MATH 1ZA3/A copy.md'" in log.text(), log.text()
+        assert md_files(b.bridge) == ["MATH 1ZA3/A copy.md", "MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"]
+        assert b.snap()["items"][str(b.ids()["q1"])]["path"] == "MATH 1ZA3/Quiz 1.md"
+
+    # The copy of the note of a deleted item: only the older note gets `mactrack_missing`.
+    import server
+
+    with bridge_env() as b:
+        manual = server.create_item(str(b.db), {"course": "MATH 1ZA3", "title": "Own quiz", "weight": 4})
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        time.sleep(0.05)
+        shutil.copyfile(folder / "Own quiz.md", folder / "0 copy.md")
+        copied = tree_state(folder)["0 copy.md"]
+        assert server.delete_item(str(b.db), manual) is True
+        with capture_log() as log:
+            assert b.run().error is False
+        assert note_fields(folder / "Own quiz.md")["mactrack_missing"] == ["true"]
+        assert tree_state(folder)["0 copy.md"] == copied
+        assert len(log.records) == 1 and "'MATH 1ZA3/0 copy.md'" in log.text(), log.text()
+
+
+# MCT-003 AC73 (spec F4) — the note at the snapshot path of the item wins over a copy, also when
+# the copy is older after a write of the bridge; in each run the bridge writes the same note, the
+# copy stays byte for byte, and the snapshot path stays; when the snapshot-path note is deleted,
+# the older-note rule selects among the copies, and the selected note then keeps the item
+def test_bridge_copy_snapshot_path():
+    from sources import zennotes as zn
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        note, copy = folder / "Quiz 1.md", folder / "A copy.md"
+        mid = str(b.ids()["q1"])
+        time.sleep(0.05)
+        shutil.copyfile(note, copy)
+        copied = tree_state(folder)["A copy.md"]
+        for n, weight in enumerate((11, 12, 13, 14)):
+            b.ingest("avenue", [dict(BR_ITEMS[0], weight=weight)])
+            with capture_log() as log:
+                result = b.run()
+            assert result.error is False and result.written == ["MATH 1ZA3/Quiz 1.md"], (weight, result.written)
+            assert note_fields(note)["weight"] == [str(weight)], weight
+            assert tree_state(folder)["A copy.md"] == copied, weight
+            assert b.snap()["items"][mid]["path"] == "MATH 1ZA3/Quiz 1.md", weight
+            assert len(log.records) == 1 and "'MATH 1ZA3/A copy.md'" in log.text(), (weight, log.text())
+            # After the first write, the file at the snapshot path is newer than the copy.
+            assert zn.older(os.stat(copy), os.stat(note)) is True, weight
+        assert md_files(b.bridge) == ["MATH 1ZA3/A copy.md", "MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Quiz 1.md"]
+
+    # The snapshot-path note is deleted: the older of the two copies wins, not the first path.
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        mid = str(b.ids()["q1"])
+        time.sleep(0.05)
+        shutil.copyfile(folder / "Quiz 1.md", folder / "B copy.md")
+        time.sleep(0.05)
+        shutil.copyfile(folder / "Quiz 1.md", folder / "A copy.md")
+        assert zn.older(os.stat(folder / "B copy.md"), os.stat(folder / "A copy.md")) is True
+        os.unlink(folder / "Quiz 1.md")
+        copied = tree_state(folder)["A copy.md"]
+        for weight in (11, 12, 13):
+            b.ingest("avenue", [dict(BR_ITEMS[0], weight=weight)])
+            with capture_log() as log:
+                result = b.run()
+            assert result.error is False and result.written == ["MATH 1ZA3/B copy.md"], (weight, result.written)
+            assert note_fields(folder / "B copy.md")["weight"] == [str(weight)], weight
+            assert tree_state(folder)["A copy.md"] == copied, weight
+            assert b.snap()["items"][mid]["path"] == "MATH 1ZA3/B copy.md", weight
+            assert len(log.records) == 1 and "'MATH 1ZA3/A copy.md'" in log.text(), (weight, log.text())
+        assert md_files(b.bridge) == ["MATH 1ZA3/A copy.md", "MATH 1ZA3/B copy.md", "MATH 1ZA3/MATH 1ZA3.md"]
+
+
+# MCT-003 AC71 run part — a note with frontmatter that the flat reader cannot read stays byte for
+# byte; MACTrack gets no override and no item from it, and the log has one line for the note, with
+# no value of the note
+def test_bridge_unreadable_frontmatter():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:1])
+        assert b.run().error is False
+        folder = b.bridge / "MATH 1ZA3"
+        bad = {
+            "Nested.md": "---\ntags: [task]\ntitle: fake-nested\nplan:\n  week: fake-1\n---\nbody\n",
+            "Block.md": "---\npage-type: event\ntitle: fake-block\nnotes: |\n  fake-2\n---\n",
+            "Folded.md": "---\ntags: [task]\nnotes: >\n  fake-3\n---\n",
+            "Flow.md": "---\ntags: [task,\n  fake-4]\n---\n",
+            "Quoted.md": "---\ntags: [task]\ntitle: \"fake-5\n  more\"\n---\n",
+        }
+        for name, text in bad.items():
+            (folder / name).write_bytes(text.encode())
+        # A note of the bridge whose frontmatter the user made unreadable.
+        quiz = folder / "Quiz 1.md"
+        quiz.write_bytes(quiz.read_bytes().replace(b"---\n", b"---\nplan:\n  week: fake-6\n", 1))
+        before = tree_state(b.bridge)
+        record = b.snap()["items"][str(b.ids()["q1"])]
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=11)])
+        with record_callbacks() as cb, capture_log() as log:
+            result = b.run()
+        assert result.error is False and result.written == [], result.written
+        assert tree_state(b.bridge) == before
+        assert cb.overrides == [] and cb.created == []
+        assert len(log.records) == len(bad) + 1, log.text()
+        for name in list(bad) + ["Quiz 1.md"]:
+            assert len(log_lines(log, f"'MATH 1ZA3/{name}'")) == 1, (name, log.text())
+        assert "fake" not in log.text(), log.text()
+        assert b.snap()["items"][str(b.ids()["q1"])] == record
+
+
+# MCT-003 AC105 with AC71, AC98, AC99, AC100 and AC103 — a note of the bridge that a run skips
+# stays byte for byte, the snapshot keeps its record, the item gets no second note, and MACTrack
+# gets no override and no item; when the cause goes away, the next run updates the same note
+def test_bridge_skipped_note_kept():
+    from sources import zennotes as zn
+
+    def unreadable(b, note):
+        note.write_bytes(note.read_bytes().replace(b"---\n", b"---\nplan:\n  week: 1\n", 1))
+
+    def unreadable_undo(b, note):
+        note.write_bytes(note.read_bytes().replace(b"plan:\n  week: 1\n", b"", 1))
+
+    def hard_link(b, note):
+        os.link(note, b.base / "twin.md")
+
+    def hard_link_undo(b, note):
+        os.unlink(b.base / "twin.md")
+
+    def large(b, note):
+        with open(note, "a", encoding="utf-8") as f:
+            f.write("x" * zn.MAX_NOTE_BYTES)
+
+    def large_undo(b, note):
+        note.write_bytes(note.read_bytes()[:-zn.MAX_NOTE_BYTES])
+
+    def deep(b, note):
+        # The user moves the note into a folder at level 5 (the course folder is level 1).
+        target = note.parent / "a" / "b" / "c" / "d"
+        target.mkdir(parents=True)
+        os.replace(note, target / note.name)
+
+    def deep_undo(b, note):
+        os.replace(note.parent / "a" / "b" / "c" / "d" / note.name, note)
+
+    cases = {"AC71": (unreadable, unreadable_undo, "Quiz 1.md"), "AC98": (hard_link, hard_link_undo, "Quiz 1.md"),
+             "AC99": (large, large_undo, "Quiz 1.md"), "AC100": (deep, deep_undo, "a/b/c/d"),
+             "AC103": (None, None, "Quiz 1.md")}
+    for case, (make, undo, logged) in cases.items():
+        with local_zone("EST5"), bridge_env() as b:
+            b.ingest("avenue", BR_ITEMS[:2])
+            assert b.run().error is False, case
+            note = b.bridge / "MATH 1ZA3" / "Quiz 1.md"
+            files = md_files(b.bridge)
+            mid = str(b.ids()["q1"])
+            record = b.snap()["items"][mid]
+            if make is not None:
+                make(b, note)
+            before = tree_state(b.bridge)
+            hook = None
+            if case == "AC103":
+                st = note.stat()
+                calls = []
+
+                def hook(dir_fd, name):
+                    # The mtime changes during each read; the bytes stay the same.
+                    if name == "Quiz 1.md":
+                        calls.append(name)
+                        os.utime(note, ns=(st.st_atime_ns, st.st_mtime_ns + len(calls) * 10**9))
+            b.ingest("avenue", [dict(BR_ITEMS[0], weight=11), dict(BR_ITEMS[1], weight=31)])
+            zn._after_read = hook
+            try:
+                with record_callbacks() as cb, capture_log() as log:
+                    result = b.run()
+            finally:
+                zn._after_read = None
+            # The new weights change the course grades, so the course note changes too.
+            changes = {"MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Assignment 1.md"}
+            assert result.error is False and set(result.written) == changes, (case, result.written)
+            after = tree_state(b.bridge)
+            if case == "AC103":
+                assert calls == ["Quiz 1.md"] * zn.MAX_READS, calls
+                assert after["MATH 1ZA3/Quiz 1.md"][0] == before["MATH 1ZA3/Quiz 1.md"][0], case
+                after.pop("MATH 1ZA3/Quiz 1.md")
+                before.pop("MATH 1ZA3/Quiz 1.md")
+            # A rename in the course folder changes the mtime of the folder; no folder comes or goes.
+            assert set(before) == set(after), case
+            changed = {p for p in before if before[p] != after[p] and before[p][0] is not None}
+            assert changed == changes, (case, changed)
+            if case != "AC100":
+                assert md_files(b.bridge) == files, (case, md_files(b.bridge))
+            assert not [p for p in md_files(b.bridge) if p not in files and not p.endswith("/Quiz 1.md")], case
+            assert len([p for p in md_files(b.bridge) if p.endswith("Quiz 1.md")]) == 1, (case, md_files(b.bridge))
+            assert b.snap()["items"][mid] == record, (case, b.snap()["items"][mid])
+            assert cb.overrides == [] and cb.created == [], case
+            assert log_lines(log, f"'MATH 1ZA3/{logged}'"), (case, log.text())
+            assert "fake" not in log.text() and "x" * 20 not in log.text(), case
+            # The cause goes away: the next run updates the same note, with no second note.
+            if undo is not None:
+                undo(b, note)
+                with capture_log():
+                    assert b.run().error is False, case
+                assert md_files(b.bridge) == files and note_fields(note)["weight"] == ["11"], (case, md_files(b.bridge))
+                assert b.snap()["items"][mid]["path"] == "MATH 1ZA3/Quiz 1.md", case
+
+
+# MCT-003 AC101 run part — above 5000 files and folders, the run reads no note, writes no file,
+# sends no override, makes no item, writes one log line and gives error True
+def test_bridge_entry_limit_run():
+    from sources import zennotes as zn
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[:2])
+        assert b.run().error is False
+        user = b.bridge / "MATH 1ZA3" / "Mine.md"
+        user.write_text("---\ntags: [task]\n---\nmy task\n")
+        extra = b.bridge / "extra"
+        extra.mkdir()
+        count = sum(1 for _ in b.bridge.rglob("*"))
+        for n in range(zn.MAX_ENTRIES - count):
+            (extra / f"n{n:04d}.txt").write_bytes(b"")
+        assert sum(1 for _ in b.bridge.rglob("*")) == zn.MAX_ENTRIES
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=11), BR_ITEMS[1], BR_ITEMS[3]])
+        assert b.run().error is False  # exactly 5000 entries: no error
+        (extra / "last.txt").write_bytes(b"")
+        b.ingest("avenue", [dict(BR_ITEMS[0], weight=12), BR_ITEMS[1], BR_ITEMS[3], BR_ITEMS[5]])
+        before, snap = tree_state(b.bridge), b.snapshot.read_bytes()
+        with record_callbacks() as cb, capture_log() as log, record_calls("read") as reads:
+            result = b.run()
+        assert result.error is True and result.written == [], result.written
+        assert tree_state(b.bridge) == before and b.snapshot.read_bytes() == snap
+        assert reads.calls == [] and cb.overrides == [] and cb.created == []
+        assert len(log.records) == 1 and "5000" in log.text(), log.text()
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

@@ -944,6 +944,35 @@ def _remember(record, item, path, final, title):
         record["keys"][key]["note"] = values[0] if values else None
 
 
+def _birth(st):
+    """Give the creation time of a stat result, or None when the file system gives none. A value of
+    0 or less is not a creation time (a file system with no creation time can give it)."""
+    value = getattr(st, "st_birthtime", None)
+    return value if isinstance(value, (int, float)) and value > 0 else None
+
+
+def older(a, b):
+    """True when the file of the stat result a is older than the file of the stat result b (AC73).
+
+    The older file has the earlier creation time (st_birthtime). When one of the two files has no
+    creation time, or the two creation times are the same, the older file has the earlier mtime
+    (st_mtime_ns). Two files with the same times are not older than each other."""
+    ba, bb = _birth(a), _birth(b)
+    if ba is not None and bb is not None and ba != bb:
+        return ba < bb
+    return a.st_mtime_ns < b.st_mtime_ns
+
+
+def _oldest(notes):
+    """Give the note of the list (dicts with `st` and `path`) whose file is the oldest (AC73). For
+    notes of the same age, the first relative path in sort order is the oldest."""
+    best = None
+    for n in sorted(notes, key=lambda n: n["path"]):
+        if best is None or older(n["st"], best["st"]):
+            best = n
+    return best
+
+
 def _write(dirs, path, text, result, new=False):
     """Write the note at the relative path through write_atomic() in its folder. Give True on
     success. A name that is not a regular file is a skip with one log line (AC16, AC63). A new note
@@ -981,8 +1010,8 @@ def _course_text(text, code, course, path):
 
 
 def _read_notes(dirs, found, skipped):
-    """Read each `.md` file of the scan. Give the list of notes: dicts with `path`, `text` and
-    `fields`. A note that read_note() skips, or whose frontmatter the reader cannot read (AC71),
+    """Read each `.md` file of the scan. Give the list of notes: dicts with `path`, `text`,
+    `fields` and `st` (the os.fstat result of read_note()). A note that read_note() skips, or whose frontmatter the reader cannot read (AC71),
     goes into skipped with one log line."""
     notes = []
     for f in found.files:
@@ -1004,7 +1033,7 @@ def _read_notes(dirs, found, skipped):
             log.warning("zennotes: skipped note %s, frontmatter that the reader cannot read", show(f.path))
             skipped.add(f.path)
             continue
-        notes.append({"path": f.path, "text": note.text, "fields": fields})
+        notes.append({"path": f.path, "text": note.text, "fields": fields, "st": note.st})
     return notes
 
 
@@ -1019,7 +1048,12 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     The run opens the bridge folder (open_root()), scans it, reads each note, and matches each note
     to an item (plan decision 5): first by the relative path of a snapshot record, then by its
     `mactrack_id`. A note belongs to the item whose `ids` contain the `mactrack_id`, or one of the
-    ids of the snapshot record (AC12, AC13). Then the run writes the course notes (AC8, AC53, AC54,
+    ids of the snapshot record (AC12, AC13). For two or more notes of one item, the run uses only
+    the note at the snapshot path, else the older note of older(), and writes one log line for
+    each copy (AC73, spec F4). A note that the run
+    skips (AC71, AC98-AC100, AC103) keeps its snapshot record, and its item gets no second note
+    (AC105). Above MAX_ENTRIES files and folders, the run reads no note, writes no file and gives
+    error True (AC101). Then the run writes the course notes (AC8, AC53, AC54,
     AC80), updates the note of each item, makes the note of each item with no note (AC1-AC9), marks
     the note of a deleted item with `mactrack_missing: true` (AC14), and writes the snapshot (AC106).
 
@@ -1109,24 +1143,45 @@ def _run(dirs, view, snap, state, marker, result):
             ids += [i for i in rec["ids"] if isinstance(i, int)]
         return next((by_id[i] for i in ids if i in by_id), None)
 
-    owner, gone = {}, []
-    for n in sorted(item_notes, key=lambda n: (not n["by_path"], n["path"])):
+    # Two or more notes of one item: the run reads and writes only one note, and each other note is
+    # a copy with one log line (AC73). The note at the snapshot path of the item wins. A write puts
+    # a new file at the path (os.replace, AC20), so the creation time of the written note is not
+    # its age (spec F4). Only when no note is at the snapshot path, the oldest note of older()
+    # wins. The notes of a deleted item follow the same rule.
+    groups, lost = {}, {}
+    for n in item_notes:
         it = item_of(n["mid"])
-        if it is None:
-            if n["mid"] in records or (n["mid"].isascii() and n["mid"].isdigit()):
-                gone.append(n)
-        elif it["id"] in owner:
-            log.warning("zennotes: skipped note %s, a second note of item %d", show(n["path"]), it["id"])
-        else:
-            owner[it["id"]] = n
-    # An item whose note the run skipped keeps its note: the run makes no second note (AC105).
-    kept = set()
+        if it is not None:
+            groups.setdefault(it["id"], []).append(n)
+        elif n["mid"] in records or (n["mid"].isascii() and n["mid"].isdigit()):
+            lost.setdefault(n["mid"], []).append(n)
+
+    def oldest(group):
+        n = _oldest([c for c in group if c["by_path"]] or group)
+        for copy in sorted((c for c in group if c is not n), key=lambda c: c["path"]):
+            log.warning("zennotes: skipped note %s, a copy of the note %s", show(copy["path"]), show(n["path"]))
+        return n
+
+    owner = {item_id: oldest(groups[item_id]) for item_id in sorted(groups)}
+    gone = [oldest(lost[mid]) for mid in sorted(lost)]
+    # An item whose note the run skipped keeps its note and its record: the run makes no second
+    # note (AC105). kept has the items whose snapshot path the run skipped. hidden has the items
+    # whose snapshot path the scan did not find while the run skipped an entry: the user can have
+    # moved the note into a skipped folder (AC100) or to a skipped name, so a new note can be a
+    # second note. An item of kept or hidden whose note the run found at another path is updated
+    # at that path (AC13); for example, a course folder that became a link after a move (AC63).
+    kept, hidden = set(), set()
+    files = {f.path for f in found.files}
     for mid, rec in records.items():
         if isinstance(rec, dict) and isinstance(rec.get("path"), str) and rec["path"]:
-            if _under(tuple(rec["path"].split("/")), skipped):
-                it = item_of(mid)
-                if it is not None:
-                    kept.add(it["id"])
+            path = tuple(rec["path"].split("/"))
+            it = item_of(mid)
+            if it is None:
+                continue
+            if _under(path, skipped):
+                kept.add(it["id"])
+            elif skipped and path not in files:
+                hidden.add(it["id"])
 
     # The course notes first, so that `<course>/<course>.md` is the name of the course note (AC53).
     for code in sorted(courses, key=str):
@@ -1164,7 +1219,11 @@ def _run(dirs, view, snap, state, marker, result):
         n = owner.get(it["id"])
         if n is not None:
             _update_note(dirs, n, it, records, state, foreign, marker, result)
-        elif it["id"] not in kept:
+        elif it["id"] in kept:
+            pass  # the run wrote the one log line of the skip (AC105)
+        elif it["id"] in hidden:
+            log.warning("zennotes: no new note for item %d, its note can be in a skipped entry", it["id"])
+        else:
             _new_note(dirs, it, records, item_of, marker, result, skipped)
 
     # The note of a deleted item stays, with `mactrack_missing: true` (AC14).
