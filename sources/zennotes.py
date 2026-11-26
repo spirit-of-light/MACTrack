@@ -1677,8 +1677,10 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
                 by_id.setdefault(i, it)
 
         def item_of(mid):
-            ids = [int(mid)] if mid.isascii() and mid.isdigit() else []
             rec = records.get(mid)
+            if isinstance(rec, dict) and rec.get("gone"):
+                return None  # SQLite can give the id of a deleted item to a new item (_gone())
+            ids = [int(mid)] if mid.isascii() and mid.isdigit() else []
             if isinstance(rec, dict) and isinstance(rec.get("ids"), list):
                 ids += [i for i in rec["ids"] if isinstance(i, int)]
             return next((by_id[i] for i in ids if i in by_id), None)
@@ -1833,6 +1835,10 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
         items, courses = got
         item_of, owner, gone, kept, hidden = match(items, True)
 
+    # The records of the deleted items, before a new item with the same id gets a note (_gone()).
+    for n in gone:
+        _gone(n, records)
+
     # The course notes first, so that `<course>/<course>.md` is the name of the course note (AC53).
     for code in sorted(courses, key=str):
         course = courses[code]
@@ -1956,6 +1962,20 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
     records[mid] = record
 
 
+def _gone(n, records):
+    """Mark the snapshot record of the note n, whose item went away from MACTrack (AC14), with
+    `gone`, the relative path, and the course and the title of the note. The id of the item does
+    not match such a record again: SQLite can give the id of a deleted row with the highest id to a
+    new row, and that new item gets its own note (_new_note())."""
+    rec = records.get(n["mid"])
+    if not isinstance(rec, dict):
+        rec = records[n["mid"]] = {}
+    rec["gone"] = True
+    rec["path"] = _rel(n["path"])
+    rec["course"] = first(n["fields"].get("course", []))
+    rec.setdefault("title", first(n["fields"].get("title", [])))
+
+
 def _note_deleted(it, records, item_of):
     """The user deleted the note of an item that came from a note of the user (an adopt record).
     The run makes no new note: the item stays in MACTrack, and its snapshot record gets `deleted`,
@@ -2027,6 +2047,14 @@ def _new_note(dirs, it, records, item_of, marker, result, folder_of):
         return
     for mid in [m for m in records if item_of(m) is it]:
         del records[mid]
+    mid = str(it["id"])
+    old = records.get(mid)
+    if isinstance(old, dict) and old.get("gone"):
+        # The record of a deleted item with the same id keeps its old note (_gone()).
+        key, count = f"{mid}-gone", 2
+        while key in records:
+            key, count = f"{mid}-gone-{count}", count + 1
+        records[key] = records.pop(mid)
     record = {}
     _remember(record, it, path, text, set_["title"])
-    records[str(it["id"])] = record
+    records[mid] = record

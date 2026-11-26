@@ -11780,6 +11780,39 @@ def test_bridge_new_note_at_deleted_path():
         assert md_files(folder) == ["MATH 1ZA3.md", "Mine.md"], md_files(folder)
 
 
+# MCT-003 review fix 3 (AC14) — SQLite gives the id of a deleted row with the highest id to the next
+# row; after a run marked the record of the deleted item, the new item with the same id does not get
+# the old note: it gets a new note in its own course folder, and the old note keeps
+# `mactrack_missing: true` and its values
+def test_bridge_reused_id():
+    import server
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_ITEMS[3:4])
+        old = server.create_item(str(b.db), {"course": "MATH 1ZA3", "title": "Own quiz", "weight": 4})
+        assert b.run().error is False
+        own = b.bridge / "MATH 1ZA3" / "Own quiz.md"
+        assert server.delete_item(str(b.db), old) is True
+        assert b.run().error is False
+        before = own.read_bytes()
+        assert note_fields(own)["mactrack_missing"] == ["true"]
+        new = server.create_item(str(b.db), {"course": "PHYS 1D03", "title": "Other lab", "weight": 7})
+        assert new == old, (new, old)  # the precondition: SQLite gave the same id again
+        with capture_log() as log:
+            assert b.run().error is False
+        assert own.read_bytes() == before
+        other = b.bridge / "PHYS 1D03" / "Other lab.md"
+        fields = note_fields(other)
+        assert fields["mactrack_id"] == [str(new)] and fields["title"] == ["Other lab"], fields
+        assert fields["weight"] == ["7"] and "mactrack_missing" not in fields, fields
+        assert "copy" not in log.text(), log.text()
+        for _ in range(2):
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().written == []
+            assert cb.overrides == [] and log.records == [], log.text()
+        assert own.read_bytes() == before and note_fields(other)["title"] == ["Other lab"]
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
