@@ -910,11 +910,12 @@ def sync_once(db):
     return 0 if all(statuses.get(s) == "ok" for s in sources.sync.SOURCES) else 1
 
 
-def bridge_once(db):
+def bridge_once(db, accept=False):
     """Do one bridge run into the vault with no sync and no server (MCT-003 AC39, AC44), and give the
-    exit status: 0 for a run with no error, else 1. With no MACTRACK_VAULT, write exactly one log
-    line, open no file and give 1 (AC43, plan ambiguity A2). When another holder has sync.lock, print
-    `sync already running`, write no note and give 1 (AC45)."""
+    exit status: 0 for a run with no error, else 1. With accept True (--accept-edits), the run sends
+    the pending edits and the new vault edits with no limit (AC92). With no MACTRACK_VAULT, write
+    exactly one log line, open no file and give 1 (AC43, plan ambiguity A2). When another holder has
+    sync.lock, print `sync already running`, write no note and give 1 (AC45)."""
     if sources.zennotes.config()[1] == sources.zennotes.NO_VAULT:
         sources.zennotes.log.warning("zennotes: %s", sources.zennotes.NO_VAULT)
         return 1
@@ -927,7 +928,7 @@ def bridge_once(db):
         result = []
 
         def run():
-            result.append(run_bridge(db))
+            result.append(run_bridge(db, accept=accept))
             return result[-1]
         # A run that gives None did nothing, because the vault value went away: this is an error.
         return 1 if bridge_error(run) or result[-1] is None else 0
@@ -937,17 +938,22 @@ def bridge_once(db):
 
 def main(argv=None, db=HERE / "tracker.db"):
     """Run the server, or with --sync do one sync, or with --zennotes do one bridge run, and give the
-    exit status. Tests give a temporary db."""
+    exit status. --accept-edits is valid only with --zennotes (MCT-003 AC92, plan ambiguity A10);
+    without it, argparse gives exit status 2 and nothing runs. Tests give a temporary db."""
     p = argparse.ArgumentParser(prog="server.py", description="MACTrack local server.")
     once = p.add_mutually_exclusive_group()
     once.add_argument("--sync", action="store_true", help="sync every source once, then exit (no server)")
     once.add_argument("--zennotes", action="store_true",
                       help="update the ZenNotes vault once, with no sync, then exit (no server)")
+    p.add_argument("--accept-edits", action="store_true",
+                   help="with --zennotes: send the pending edits from the vault to MACTrack, with no limit")
     args = p.parse_args(argv)
+    if args.accept_edits and not args.zennotes:
+        p.error("--accept-edits needs --zennotes")
     if args.sync:
         return sync_once(db)
     if args.zennotes:
-        return bridge_once(db)
+        return bridge_once(db, accept=args.accept_edits)
     srv = make_server(db=db, frontend=os.environ.get("MACTRACK_FRONTEND", FRONTEND))
     srv.start_timer()  # the server listens now: a sync at once, then every SYNC_PERIOD_MIN minutes (AC46)
     srv.serve_forever()

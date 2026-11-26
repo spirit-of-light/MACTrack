@@ -11256,6 +11256,150 @@ def test_bridge_pending_mt_change():
         assert note_fields(task_note(b, 2))["due"] == [BR_DL[3]]
         assert note_fields(task_note(b, 1))["due"] == [BR_DL[0]] and all_overrides(b) == {}
 
+# ---- MCT-003 Step 17: --accept-edits and the read-back switch ---------------------------------------
+
+BR_MORE = [{"source_id": f"k{n}", "course": BR_COURSE, "title": f"Task {n}"} for n in (7, 8)]
+
+
+# MCT-003 AC92 — 6 pending edits from AC91 and 1 pending edit from AC89; `server.py --zennotes
+# --accept-edits` sends all 7 with the origin `zennotes`, and no pending edit stays; a later run
+# without the flag sends nothing; a `repeat` note and a marked item still send no edit; a pending
+# edit that a rule refuses (a `repeat` key after the edit) is not sent, and it ends
+def test_cli_accept_edits():
+    with local_zone("EST5"), bridge_env() as b:
+        marked = dict(BR_MORE[1], mark=8, out_of=10)
+        b.ingest("avenue", BR_TASKS + [BR_MORE[0], marked])
+        assert b.run().error is False
+        ids = b.ids()
+        edit_note(task_note(b, 7), repeat="weekly")
+        b.ingest("avenue", BR_TASKS[:5] + [dict(BR_TASKS[5], done=True), BR_MORE[0], marked])
+        assert b.run().error is False
+        for n in range(1, 7):
+            edit_note(task_note(b, n), weight=n + 10)
+        with capture_log():
+            assert b.run().error is False
+        edit_note(task_note(b, 6), status="open")
+        with capture_log() as log:
+            assert b.run().error is False
+        assert all_overrides(b) == {}
+        assert log_lines(log, PENDING_LINE) == [pending_line(7)], log.text()
+        # In the run of the flag, the repeat note gets a due edit and the marked item a status edit.
+        edit_note(task_note(b, 7), due="2026-12-09T08:00")
+        edit_note(task_note(b, 8), status="open")
+        with capture_log() as log:
+            assert cli_bridge(["--zennotes", "--accept-edits"], b.db) == (0, "")
+        o = all_overrides(b)
+        assert set(o) == {ids[f"k{n}"] for n in range(1, 7)}, o
+        for n in range(1, 7):
+            v = o[ids[f"k{n}"]]
+            assert v["weight"]["value"] == n + 10 and v["weight"]["origin"] == "zennotes", v
+            assert set(v) == ({"weight", "done"} if n == 6 else {"weight"}), v
+        assert o[ids["k6"]]["done"]["value"] is False and o[ids["k6"]]["done"]["origin"] == "zennotes", o
+        assert view_item(b, ids["k6"])["done"] is False
+        assert len(log_lines(log, OVERRIDE_LINE)) == 7, log.text()
+        assert log_lines(log, PENDING_LINE) == [] and "2026-12-09" not in log.text(), log.text()
+        assert all(pending_of(b, f"k{n}") == {} for n in range(1, 9))
+        assert note_fields(task_note(b, 6))["status"] == ["open"]
+        assert note_fields(task_note(b, 8))["status"] == ["done"]
+        # A later run without the flag sends nothing.
+        for _ in range(2):
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().error is False
+            assert cb.overrides == [] and log_lines(log, PENDING_LINE) == [], cb.overrides
+        assert all_overrides(b) == o
+    # A pending due edit, then the user adds a `repeat` key: the flag sends no due override, and the
+    # pending edit ends.
+    with local_zone("EST5"), bridge_env() as b:
+        make_pending(b)
+        edit_note(task_note(b, 1), repeat="weekly")
+        with capture_log() as log:
+            assert cli_bridge(["--zennotes", "--accept-edits"], b.db) == (0, "")
+        assert all_overrides(b) == {} and pending_of(b, "k1") == {}
+        assert log_lines(log, PENDING_LINE) == [] and len(log_lines(log, "repeat key")) == 1, log.text()
+
+
+# MCT-003 AC92, plan ambiguity A10 — `--accept-edits` without `--zennotes` is an argparse error with
+# exit status 2 and its own message (not the message of an unknown flag), and no run starts
+def test_cli_accept_edits_needs_zennotes():
+    import contextlib
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:1])
+        for argv in (["--accept-edits"], ["--sync", "--accept-edits"]):
+            calls = []
+            with fake_bridge() as br, contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    cli(argv, b.db, sync=fake_sync({}, calls))
+                except SystemExit as e:
+                    code = e.code
+                else:
+                    raise AssertionError(f"server.main({argv}) gave no SystemExit")
+            assert code == 2, (argv, code)
+            assert "--accept-edits needs --zennotes" in err.getvalue(), err.getvalue()
+            assert br.calls == [] and calls == [], (br.calls, calls)
+            assert not b.bridge.exists() and not b.snapshot.exists()
+
+
+# MCT-003 AC96, plan ambiguity A9 — with MACTRACK_VAULT_READBACK=0, a status edit, a weight edit and
+# a note of the user in a course folder give no override and no item, and the notes get the MACTrack
+# values; with the variable absent, the same notes give overrides and an item; with read-back off, a
+# pending edit stays pending and its note keeps the vault value, `--accept-edits` sends nothing, and
+# a new note value ends the pending edit with no override
+def test_bridge_readback_off():
+    with bridge_env() as b:
+        b.ingest("avenue", [dict(t, weight=2) for t in BR_TASKS[:2]])
+        assert b.run().error is False
+        ids = b.ids()
+        mine = user_note(b.bridge / "MATH 1ZA3" / "Mine.md", "---\ntags: [task]\ntitle: fake-mine\n---\n")
+        data = mine.read_bytes()
+        with env(MACTRACK_VAULT_READBACK="0"):
+            edit_note(task_note(b, 1), status="done")
+            edit_note(task_note(b, 2), weight=7)
+            with record_callbacks() as cb, capture_log() as log:
+                assert b.run().error is False
+            assert cb.overrides == [] and cb.created == [], (cb.overrides, cb.created)
+            assert log_lines(log, OVERRIDE_LINE) == [] and log_lines(log, NEW_ITEM_LINE) == [], log.text()
+            assert note_fields(task_note(b, 1))["status"] == ["open"]
+            assert note_fields(task_note(b, 2))["weight"] == ["2"]
+            assert mine.read_bytes() == data and b.snap()["adopted"] == {}
+            with record_callbacks() as cb:
+                assert b.run().written == []
+            assert cb.overrides == [] and cb.created == []
+            assert all_overrides(b) == {} and manual_rows(b) == {}
+        # The variable absent: the same notes give overrides and an item.
+        edit_note(task_note(b, 1), status="done")
+        edit_note(task_note(b, 2), weight=7)
+        with capture_log():
+            assert b.run().error is False
+        o = all_overrides(b)
+        assert o[ids["k1"]]["done"]["value"] is True and o[ids["k2"]]["weight"]["value"] == 7, o
+        assert all(f["origin"] == "zennotes" for v in o.values() for f in v.values()), o
+        assert len(manual_rows(b)) == 1 and mine.read_bytes() != data
+    # A pending edit with read-back off (plan ambiguity A9).
+    with local_zone("EST5"), bridge_env() as b:
+        old, _ = make_pending(b)
+        with env(MACTRACK_VAULT_READBACK="0"):
+            for argv in (None, ["--zennotes", "--accept-edits"]):
+                with capture_log() as log:
+                    if argv is None:
+                        assert b.run().error is False
+                    else:
+                        assert cli_bridge(argv, b.db) == (0, "")
+                assert task_note(b, 1).read_bytes() == old[1], argv
+                assert pending_of(b, "k1") == {"due": BR_DL[0]}, argv
+                assert log_lines(log, PENDING_LINE) == [pending_line(1)], (argv, log.text())
+                assert all_overrides(b) == {}, argv
+            # A new note value is no edit with read-back off: the pending edit ends, and the note
+            # gets the MACTrack value.
+            edit_note(task_note(b, 1), due="2026-12-09T08:00")
+            with capture_log() as log:
+                assert b.run().error is False
+            assert pending_of(b, "k1") == {} and log_lines(log, PENDING_LINE) == [], log.text()
+            assert note_fields(task_note(b, 1))["due"] == [BR_DL[1]]
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [] and all_overrides(b) == {}
+
 
 if __name__ == "__main__":
     failed = 0

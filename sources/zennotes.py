@@ -1057,14 +1057,15 @@ def _vault_mt(key, value):
     return read_number(value)
 
 
-def vault_edits(fields, item, record, fenced=True):
+def vault_edits(fields, item, record, fenced=True, accept=False):
     """Give (override, keys, refused, pending) for the vault edits of the shared keys of one note
     (plan decision 4). fields are the note fields, item is the item of course_view(), record is the
-    snapshot record of the note, and fenced is True when the frontmatter has its end fence. override
-    has the fields for set_override(), and keys has the note keys that give them. refused has a
-    pair (key, reason) for each `due` or `when` change that the run does not send (REFUSE_REPEAT,
-    REFUSE_UNREADABLE, REFUSE_PARTIAL); the run writes one log line for each. pending has the note
-    value of each key with a pending edit after this check (AC89, AC119-AC121).
+    snapshot record of the note, and fenced is True when the frontmatter has its end fence. accept
+    is True for a run of ACCEPT_COMMAND (AC92). override has the fields for set_override(), and keys
+    has the note keys that give them. refused has a pair (key, reason) for each `due` or `when`
+    change that the run does not send (REFUSE_REPEAT, REFUSE_UNREADABLE, REFUSE_PARTIAL); the run
+    writes one log line for each. pending has the note value of each key with a pending edit after
+    this check (AC89, AC119-AC121).
 
     A key is a vault change only when the note value differs from the last note value in the
     snapshot. A record with no note value for the key gives no edit. Then:
@@ -1090,7 +1091,11 @@ def vault_edits(fields, item, record, fenced=True):
     ends when the current MACTrack value is the same as its value (AC121). When the note value
     changed, the old pending edit ends, and the newest note value is a new vault change with the
     rules above (AC120). Thus the bridge never sends an older vault value after a newer one. The
-    limit of AC91 is a rule of the run, not of one note."""
+    limit of AC91 is a rule of the run, not of one note.
+
+    With accept True (AC92), each pending edit is a vault change with the note value, and AC89 does not
+    apply: the value goes into override, not into pending. The other rules stay (AC26, AC33, AC66,
+    AC70). Thus pending is empty, and a pending edit that a rule refuses ends."""
     override, keys, refused, pending = {}, [], [], {}
     entries = record.get("keys")
     if not isinstance(entries, dict):
@@ -1105,7 +1110,7 @@ def vault_edits(fields, item, record, fenced=True):
         now = _mt_value(item, key)
         held = "pending" in entry
         value = _note_value(fields, key)
-        if value == entry["note"]:
+        if value == entry["note"] and not (held and accept):
             if held and not _same(_vault_mt(key, entry["pending"]), now):
                 pending[key] = entry["pending"]
             continue
@@ -1144,12 +1149,32 @@ def vault_edits(fields, item, record, fenced=True):
                 continue
             field = "weight"
         mt = entry.get("mt") if isinstance(entry.get("mt"), list) else []
-        if any(_same(want, v) and not _same(v, now) for v in mt):
+        if not accept and any(_same(want, v) and not _same(v, now) for v in mt):
             pending[key] = value
             continue
         override[field] = want
         keys.append(key)
     return override, keys, refused, pending
+
+
+def held_edits(fields, item, record):
+    """Give the pending edits that stay in a run with read-back off (AC96, plan ambiguity A9): {key:
+    vault value} for each key of the record with a pending edit whose note value did not change. The
+    run reads no new vault edit, so a pending edit ends when the note value changed (AC120 does not
+    apply) or when the MACTrack value is the same as its value (AC121)."""
+    pending = {}
+    entries = record.get("keys")
+    if not isinstance(entries, dict):
+        return pending
+    for key in EDIT_KEYS:
+        entry = entries.get(key)
+        if key not in _shared_keys(is_event(item)) or not isinstance(entry, dict):
+            continue
+        if "pending" not in entry or "note" not in entry or _note_value(fields, key) != entry["note"]:
+            continue
+        if not _same(_vault_mt(key, entry["pending"]), _mt_value(item, key)):
+            pending[key] = entry["pending"]
+    return pending
 
 
 def _keep(key, n, item, record):
@@ -1166,9 +1191,14 @@ def _keep(key, n, item, record):
 
     A key with a pending edit keeps the vault value, also when MACTrack changes (AC119 item 2,
     AC121). When a pending edit ended in this run and the note value gives the MACTrack value
-    (AC120 item 1, AC121), the note keeps its value, for example a time range in `due`."""
+    (AC120 item 1, AC121), the note keeps its value, for example a time range in `due`.
+
+    With read-back off (AC96), only a pending edit and a value that gives the MACTrack value stay.
+    Each other key gets the MACTrack value."""
     if key in n.get("edited", ()) or key in n.get("pending", ()):
         return True
+    if n.get("no_readback"):
+        return _agrees(key, n["fields"], item)
     if key in n.get("restore", ()):
         return False
     entries = record.get("keys")
@@ -1396,7 +1426,8 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     fields) and create_item(body) are the MACTrack callbacks; create_item() gives the id of the new
     manual item.
     snapshot_path is the path of zennotes.json (None gives store.bridge_path()). marker is the zn
-    setting of zn_marker(). readback and accept are for the edits from the vault (AC92, AC96).
+    setting of zn_marker(). readback is False to read no edit from the vault (AC96), and accept is
+    True for a run of ACCEPT_COMMAND (AC92).
     course_key(name) gives the MACTrack course key of a folder name (server.course_key()); with
     None, only the folder of file_name() of a course code is the folder of that course.
 
@@ -1427,6 +1458,15 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     that value, also when MACTrack changes (AC119, AC121). A newer note value replaces a pending
     edit (AC120). A run that ends with pending edits writes one log line with their number and
     ACCEPT_COMMAND, and with no value (AC119).
+
+    With accept True (ACCEPT_COMMAND, AC92), the run sends each pending edit and each new vault edit,
+    with no MAX_EDITS limit and with no AC89 rule; the other refusals stay (vault_edits()). Then no
+    pending edit stays.
+
+    With readback False (MACTRACK_VAULT_READBACK=0, AC96), the run sends no override, makes no item
+    from a note of the user, and writes the MACTrack values into the notes. Only a pending edit
+    whose note value did not change stays, and its note keeps the vault value (held_edits(), plan
+    ambiguity A9). Thus accept True sends nothing in such a run.
 
     The notes of the user (plan decision 6): a note with no `mactrack_id`, no snapshot record and no
     adopt record for its path, in a folder below the bridge folder, with the task marker or
@@ -1471,7 +1511,7 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     dirs = _Dirs(root_fd)
     try:
         done = _run(dirs, view, set_override, create_item, snapshot_path, snap, state, marker, result,
-                    course_key)
+                    course_key, readback, accept)
         if done and state != "foreign" and (state != "ok" or snap != old):
             try:
                 save_snapshot(snapshot_path, snap)
@@ -1495,7 +1535,8 @@ def _view(view, result):
     return items, data.get("courses") or {}
 
 
-def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, marker, result, course_key=None):
+def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, marker, result, course_key=None,
+         readback=True, accept=False):
     """The body of run(). Give True when the run came to its end, so the snapshot can be written."""
     found = scan(dirs.fds[()])
     if found.error:
@@ -1617,7 +1658,11 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
         rec = records.get(n["mid"]) if n is not None and state == "ok" else None
         if not isinstance(rec, dict):
             continue
-        override, keys, refused, pending = vault_edits(n["fields"], it, rec, n["fenced"])
+        if not readback:
+            # Read-back off (AC96): no edit goes to MACTrack, and no new pending edit starts.
+            n["pending"], n["no_readback"] = held_edits(n["fields"], it, rec), True
+            continue
+        override, keys, refused, pending = vault_edits(n["fields"], it, rec, n["fenced"], accept)
         n["pending"] = pending
         for key, why in refused:
             if why == REFUSE_REPEAT:
@@ -1633,8 +1678,8 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
             edits.append((it, n, override, keys))
     # Above MAX_EDITS new vault edits in one run, the run sends none of them, and each becomes a
     # pending edit (AC91, risk R3). The pending edits of AC89 and the edits that were already
-    # pending do not count.
-    if sum(len(keys) for _, _, _, keys in edits) > MAX_EDITS:
+    # pending do not count. A run of ACCEPT_COMMAND has no limit (AC92).
+    if not accept and sum(len(keys) for _, _, _, keys in edits) > MAX_EDITS:
         for _, n, _, keys in edits:
             n["pending"].update((key, _note_value(n["fields"], key)) for key in keys)
         edits = []
@@ -1652,8 +1697,9 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
 
     # The notes of the user become manual items (AC35, AC75, AC95, AC104, plan decision 6). With
     # the snapshot state `foreign`, the run cannot record the adopt step, so it makes no item (AC107).
+    # With read-back off, the run makes no item, and the notes do not change (AC96).
     ready = []
-    for n in user_notes if not foreign else ():
+    for n in user_notes if readback and not foreign else ():
         got = adopt_body(n)
         if got is None:
             log.warning("zennotes: no item from note %s: no title, or a due, when or weight value that MACTrack "
