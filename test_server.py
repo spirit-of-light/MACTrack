@@ -5040,6 +5040,19 @@ def test_no_home_paths_in_tests():
     assert pattern.search("x " + home + "u/Notes") and not pattern.search("/d2l" + home + "6606")
 
 
+# MCT-003 AC108, AC110 (risks R11, R12) — the public README has the rollback procedure of the bridge
+# and says which data goes into the vault and who can read it. It has no path below the home folder.
+def test_readme_bridge_docs():
+    text = (ROOT / "README.md").read_text()
+    headings = [line.lstrip("#").strip() for line in text.splitlines() if line.startswith("#")]
+    assert "Rollback procedure" in headings, headings
+    for word in ("tracker.db", "zennotes.json", "git revert", '"origin": "zennotes"'):  # AC108
+        assert word in text, f"AC108: the README has no {word!r}"
+    for word in ("marks", "course grades", "URLs", "MCP", "server mode", "backups"):  # AC110
+        assert word in text, f"AC110: the README has no {word!r}"
+    assert "/" + "home" + "/" not in text, "the README has a path below the home folder"
+
+
 # AC9, AC10 — a store that cannot be read: each source gets `error` with the cause, and no request goes out
 def test_sync_store_unreadable():
     with sync_env() as s:
