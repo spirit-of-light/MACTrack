@@ -8,7 +8,7 @@ import io
 import json
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 import shutil
 import sqlite3
 import subprocess
@@ -10317,6 +10317,274 @@ def test_bridge_override_log():
         with capture_log() as log:
             assert b.run().error is False
         assert log_lines(log, OVERRIDE_LINE) == [], log.text()
+
+
+DUE_REFUSED = "no due override"
+BR_DUES = [dict(t, due=d) for t, d in zip(BR_TASKS, (
+    "2026-12-01T23:59:00-05:00", "2026-12-02", "2026-12-04T09:30:00-05:00", "2026-12-05", None, None))]
+BR_EVENTS = [{"source_id": f"x{n}", "course": BR_COURSE, "title": f"Exam {n}", "due": d}
+             for n, d in ((1, "2026-12-07T19:00:00-05:00"), (2, "2026-12-08"), (3, "2026-12-09T09:00:00-05:00"),
+                          (4, "2026-12-10"))]
+
+
+def event_note(b, n):
+    return b.bridge / "MATH 1ZA3" / f"Exam {n}.md"
+
+
+def due_override(b, item_id):
+    """Give the `due` entry of the overrides of the row item_id, after a check of its origin."""
+    o = db_overrides(b, item_id)
+    assert set(o) == {"due"} and o["due"]["origin"] == "zennotes", o
+    return o["due"]["value"]
+
+
+def no_fence(path):
+    """Remove the end fence of the frontmatter of a note, as a short read of the note can show it."""
+    p = Path(path)
+    lines_ = p.read_text(encoding="utf-8").split("\n")
+    end = lines_.index("---", 1)
+    p.write_text("\n".join(lines_[:end] + lines_[end + 1:]), encoding="utf-8")
+
+
+# MCT-003 AC27 — a date and time in `due` gives a `due` override that parse_due() reads as that local
+# time, also on the two sides of a DST change; a date gives the date; the note keeps the user value,
+# and the next run sends nothing and writes nothing
+def test_bridge_edit_due():
+    import server
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_DUES[:3])
+        assert b.run().error is False
+        ids = b.ids()
+        assert note_fields(task_note(b, 1))["due"] == ["2026-12-01T23:59"]
+        edit_note(task_note(b, 1), due="2026-12-03T09:00")
+        edit_note(task_note(b, 2), due="2026-12-03")
+        with capture_log() as log:
+            assert b.run().error is False
+        assert due_override(b, ids["k1"]) == "2026-12-03T09:00"
+        got = server.parse_due(view_item(b, ids["k1"])["due"])
+        assert got == datetime(2026, 12, 3, 9, 0).astimezone() and got.utcoffset() == timedelta(hours=-5), got
+        assert due_override(b, ids["k2"]) == "2026-12-03" and view_item(b, ids["k2"])["due"] == "2026-12-03"
+        assert db_overrides(b, ids["k3"]) == {}
+        assert note_fields(task_note(b, 1))["due"] == ["2026-12-03T09:00"]
+        assert note_fields(task_note(b, 2))["due"] == ["2026-12-03"]
+        assert sorted(log_lines(log, OVERRIDE_LINE)) == sorted(
+            f"zennotes: override from the vault: item {ids[k]}, key due" for k in ("k1", "k2")), log.text()
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [], cb.overrides
+    # A zone with DST: a summer time and a winter time each stay the local time of the note.
+    with local_zone("EST5EDT,M3.2.0,M11.1.0"), bridge_env() as b:
+        b.ingest("avenue", [dict(BR_TASKS[0], due="2026-07-01T13:00:00+00:00"),
+                            dict(BR_TASKS[1], due="2026-10-30T13:00:00+00:00")])
+        assert b.run().error is False
+        ids = b.ids()
+        assert note_fields(task_note(b, 1))["due"] == ["2026-07-01T09:00"]
+        assert note_fields(task_note(b, 2))["due"] == ["2026-10-30T09:00"]
+        edit_note(task_note(b, 1), due="2026-07-01T10:00")
+        edit_note(task_note(b, 2), due="2026-11-02T10:00")
+        assert b.run().error is False
+        for n, offset, want in ((1, -4, datetime(2026, 7, 1, 10, 0)), (2, -5, datetime(2026, 11, 2, 10, 0))):
+            got = server.parse_due(due_override(b, ids[f"k{n}"]))
+            assert got.replace(tzinfo=None) == want and got.utcoffset() == timedelta(hours=offset), got
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [], cb.overrides
+        assert note_fields(task_note(b, 2))["due"] == ["2026-11-02T10:00"]
+
+
+# MCT-003 AC28 — a date with a start time, or a date only, in `when` of an event note gives a `due`
+# override with that date and time; the note stays an event note with the user value
+def test_bridge_edit_when():
+    import server
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_EVENTS[:3])
+        assert b.run().error is False
+        ids = b.ids()
+        assert note_fields(event_note(b, 1))["when"] == ["2026-12-07T19:00"]
+        edit_note(event_note(b, 1), when="2026-12-10T18:30")
+        edit_note(event_note(b, 2), when="2026-12-11")
+        with capture_log() as log:
+            assert b.run().error is False
+        assert due_override(b, ids["x1"]) == "2026-12-10T18:30"
+        got = server.parse_due(view_item(b, ids["x1"])["due"])
+        assert got == datetime(2026, 12, 10, 18, 30).astimezone(), got
+        assert due_override(b, ids["x2"]) == "2026-12-11"
+        assert db_overrides(b, ids["x3"]) == {}
+        for n, value in ((1, "2026-12-10T18:30"), (2, "2026-12-11")):
+            fields = note_fields(event_note(b, n))
+            assert fields["when"] == [value] and fields["page-type"] == ["event"] and "due" not in fields, fields
+        assert len(log_lines(log, OVERRIDE_LINE)) == 2 and log_lines(log, "key when"), log.text()
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [], cb.overrides
+
+
+# MCT-003 AC67 — a time range gives its start time; a `when` range of days gives its first date, with
+# its start time when it has one; the note keeps the range, and the next run sends nothing
+def test_bridge_due_ranges():
+    from sources import zennotes as zn
+
+    cases = (
+        ("2026-12-03", "due", "2026-12-03"),
+        ("2026-12-03T09:00", "due", "2026-12-03T09:00"),
+        ("2026-12-03T09:00-10:00", "due", "2026-12-03T09:00"),
+        ("2026-12-03T09:00-10:00", "when", "2026-12-03T09:00"),
+        ("2026-12-03/2026-12-05", "when", "2026-12-03"),
+        ("2026-12-03T22:00/2026-12-04T02:00", "when", "2026-12-03T22:00"),
+        ("2026-12-03/2026-12-03", "when", "2026-12-03"),
+        # zn reads a `due` range of days as its date with no time, and as a value that is not
+        # correct: the bridge does not read it.
+        ("2026-12-03/2026-12-05", "due", None),
+        ("2026-12-03T10:00-09:00", "due", None),
+        ("2026-12-03T10:00-10:00", "when", None),
+        ("2026-12-05/2026-12-03", "when", None),
+        ("2026-12-03T09:00/2026-12-04", "when", None),
+        ("2026-12-03T09:00/2026-12-03T08:00", "when", None),
+        ("2026-12-03T09:00/2026-12-04T10:00-11:00", "when", None),
+        ("2026-12-03..2026-12-05", "when", None),
+        ("2026-12-03T25:00", "due", None),
+        ("2026-12-03T9:00", "due", None),
+        ("2026-12-03 09:00", "due", None),
+        ("2026-02-30", "due", None),
+        ("tomorrow", "when", None),
+        ("", "due", None),
+        (None, "due", None),
+    )
+    for value, key, want in cases:
+        assert zn.read_due(value, key) == want, (value, key, zn.read_due(value, key))
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_DUES[:1] + BR_EVENTS[:3])
+        assert b.run().error is False
+        ids = b.ids()
+        edits = {task_note(b, 1): ("due", "2026-12-03T09:00-10:00", "k1", "2026-12-03T09:00"),
+                 event_note(b, 1): ("when", "2026-12-03T09:00-10:00", "x1", "2026-12-03T09:00"),
+                 event_note(b, 2): ("when", "2026-12-03/2026-12-05", "x2", "2026-12-03"),
+                 event_note(b, 3): ("when", "2026-12-03T22:00/2026-12-04T02:00", "x3", "2026-12-03T22:00")}
+        for path, (key, value, _, _) in edits.items():
+            edit_note(path, **{key: value})
+        assert b.run().error is False
+        for path, (key, value, sid, want) in edits.items():
+            assert due_override(b, ids[sid]) == want, sid
+            assert note_fields(path)[key] == [value], path
+        with record_callbacks() as cb:
+            assert b.run().written == []
+        assert cb.overrides == [], cb.overrides
+
+
+# MCT-003 AC68, R8 — a removed `due` or `when` key gives a `due` override of null only when the
+# frontmatter has its end fence and the keys `mactrack_id`, `course` and `kind`; else no override,
+# one log line with the relative path, and the note gets the MACTrack due again
+def test_bridge_due_removed():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_DUES[:4] + BR_EVENTS[:1])
+        assert b.run().error is False
+        ids = b.ids()
+        edit_note(task_note(b, 1), remove=["due"])
+        edit_note(task_note(b, 2), remove=["due", "kind"])
+        edit_note(task_note(b, 3), remove=["due", "mactrack_id"])
+        edit_note(task_note(b, 4), remove=["due"])
+        no_fence(task_note(b, 4))
+        no_fence_text = task_note(b, 4).read_bytes()
+        edit_note(event_note(b, 1), remove=["when"])
+        with capture_log() as log:
+            assert b.run().error is False
+        assert due_override(b, ids["k1"]) is None and view_item(b, ids["k1"])["due"] is None
+        assert due_override(b, ids["x1"]) is None and view_item(b, ids["x1"])["due"] is None
+        assert "due" not in note_fields(task_note(b, 1))
+        for sid in ("k2", "k3", "k4"):
+            assert db_overrides(b, ids[sid]) == {}, sid
+        lines_ = log_lines(log, DUE_REFUSED)
+        assert len(lines_) == 3, log.text()
+        for n in (2, 3, 4):
+            assert len([line for line in lines_ if f"'MATH 1ZA3/Task {n}.md'" in line]) == 1, (n, lines_)
+        # The note with no `kind` gets `kind` and the MACTrack due again. The note with no end fence
+        # stays byte for byte.
+        two = note_fields(task_note(b, 2))
+        assert two["due"] == ["2026-12-02"] and two["kind"] == ["other"], two
+        assert task_note(b, 4).read_bytes() == no_fence_text
+        # The note with no `mactrack_id` is still the note of its snapshot path: it gets its
+        # `mactrack_id` and its due again (AC30).
+        three = note_fields(task_note(b, 3))
+        assert three["due"] == ["2026-12-04T09:30"] and three["mactrack_id"] == [str(ids["k3"])], three
+        with record_callbacks() as cb, capture_log() as log:
+            assert b.run().error is False
+        assert cb.overrides == [] and "due" not in note_fields(task_note(b, 1)), cb.overrides
+        assert len(log_lines(log, DUE_REFUSED)) == 1 and "Task 4.md" in log_lines(log, DUE_REFUSED)[0], log.text()
+
+
+# MCT-003 AC66, A7 — a `due` or `when` value that MACTrack cannot read gives no override and one
+# log line with the `mactrack_id` and no value in the first run, and no line in the second run; the
+# note keeps the value until the MACTrack due changes
+def test_bridge_bad_due_value():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_DUES[:2] + BR_EVENTS[:1])
+        assert b.run().error is False
+        ids = b.ids()
+        edit_note(task_note(b, 1), due="tomorrow")
+        edit_note(event_note(b, 1), when="2026-12-07T19:00..21:00")
+        with capture_log() as log:
+            assert b.run().error is False
+        assert all_overrides(b) == {}
+        lines_ = log_lines(log, DUE_REFUSED)
+        assert sorted(lines_) == sorted([
+            f"zennotes: no due override from item {ids['k1']}, key due: a value that MACTrack cannot read",
+            f"zennotes: no due override from item {ids['x1']}, key when: a value that MACTrack cannot read"]), lines_
+        assert "tomorrow" not in log.text() and "21:00" not in log.text(), log.text()
+        assert note_fields(task_note(b, 1))["due"] == ["tomorrow"]
+        assert note_fields(event_note(b, 1))["when"] == ["2026-12-07T19:00..21:00"]
+        with record_callbacks() as cb, capture_log() as log:
+            assert b.run().written == []
+        assert cb.overrides == [] and log_lines(log, DUE_REFUSED) == [], log.text()
+        # A7: a MACTrack due change goes into the note.
+        b.ingest("avenue", [dict(BR_DUES[0], due="2026-12-06")] + BR_DUES[1:2] + BR_EVENTS[:1])
+        with record_callbacks() as cb:
+            assert b.run().error is False
+        assert cb.overrides == [] and note_fields(task_note(b, 1))["due"] == ["2026-12-06"]
+        assert note_fields(event_note(b, 1))["when"] == ["2026-12-07T19:00..21:00"]
+
+
+# MCT-003 AC33, AC69, AC70 — a note with `repeat` sends no `due` edit (with one log line that names
+# the `mactrack_id`) and no `done` edit, keeps its values, and still gets a MACTrack due change
+def test_bridge_repeat_notes():
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", BR_DUES[:2] + BR_EVENTS[:1])
+        assert b.run().error is False
+        ids = b.ids()
+        for path in (task_note(b, 1), task_note(b, 2), event_note(b, 1)):
+            edit_note(path, repeat="weekly")
+        with record_callbacks() as cb:
+            assert b.run().error is False
+        assert cb.overrides == [], cb.overrides
+        # zn advances the due and finishes a task; the user finishes the other task.
+        edit_note(task_note(b, 1), due="2026-12-08T23:59", status="done")
+        edit_note(task_note(b, 2), status="done")
+        edit_note(event_note(b, 1), when="2026-12-14T19:00")
+        with capture_log() as log:
+            assert b.run().error is False
+        assert all_overrides(b) == {} and log_lines(log, OVERRIDE_LINE) == [], log.text()
+        lines_ = log_lines(log, DUE_REFUSED)
+        assert sorted(lines_) == sorted([
+            f"zennotes: no due override from item {ids['k1']}, key due: the note has a repeat key",
+            f"zennotes: no due override from item {ids['x1']}, key when: the note has a repeat key"]), lines_
+        one = note_fields(task_note(b, 1))
+        assert (one["due"], one["status"]) == (["2026-12-08T23:59"], ["done"]), one
+        assert note_fields(task_note(b, 2))["status"] == ["done"]
+        assert note_fields(event_note(b, 1))["when"] == ["2026-12-14T19:00"]
+        with record_callbacks() as cb, capture_log() as log:
+            assert b.run().written == []
+        assert cb.overrides == [] and log_lines(log, DUE_REFUSED) == [], log.text()
+        # AC69: a MACTrack due change goes into the notes with `repeat`.
+        b.ingest("avenue", [dict(BR_DUES[0], due="2026-12-15"), BR_DUES[1],
+                            dict(BR_EVENTS[0], due="2026-12-16T18:00:00-05:00")])
+        with record_callbacks() as cb:
+            assert b.run().error is False
+        assert cb.overrides == [], cb.overrides
+        one = note_fields(task_note(b, 1))
+        assert (one["due"], one["repeat"]) == (["2026-12-15"], ["weekly"]), one
+        assert note_fields(event_note(b, 1))["when"] == ["2026-12-16T18:00"]
+        assert all_overrides(b) == {}
 
 
 if __name__ == "__main__":

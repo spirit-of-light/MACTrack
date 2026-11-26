@@ -846,17 +846,23 @@ def push_mt(record, key, value):
 # AC53, AC54, AC60, AC64, AC65, AC76, AC80, AC81, AC90, AC93, AC94, AC106, AC117, plan decisions 3,
 # 4, 5 and 8) ------------------------------------------------------------------------------------------
 #
-# A run reads the bridge folder, matches each note to an item, sends the edits of `status` and
-# `weight` from the vault to set_override(), and then writes the MACTrack values into the notes. It
-# writes a note only when its text changes (AC51). It never renames, moves or deletes a note. This
-# version of the run makes no item, and it reads no edit of `due` and `when`: these come in later
-# steps of the plan.
+# A run reads the bridge folder, matches each note to an item, sends the edits of `status`, `due`,
+# `when` and `weight` from the vault to set_override(), and then writes the MACTrack values into the
+# notes. It writes a note only when its text changes (AC51). It never renames, moves or deletes a
+# note. This version of the run makes no item: this comes in a later step of the plan.
 
 SHARED_KEYS = ("status", "due", "when", "weight")  # the shared keys of an item note (spec terms)
-EDIT_KEYS = ("status", "weight")  # the shared keys whose vault edits this version of the run sends
+EDIT_KEYS = ("status", "due", "when", "weight")  # the shared keys whose vault edits the run sends
+OWNED_FOR_REMOVE = ("mactrack_id", "course", "kind")  # a removed due needs these keys in the note (AC68)
+# The reasons why the run sends no `due` edit. Each gives one log line (AC33, AC66, AC68).
+REFUSE_REPEAT = "repeat"
+REFUSE_UNREADABLE = "unreadable"
+REFUSE_PARTIAL = "partial"
 # The zn statuses that mean finished. zn reads `status` in lower case (AC65, AC117).
 FINISHED = ("done", "complete", "completed", "x", "cancelled", "canceled")
 _NUMBER = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+# zn IsValidClockTime: a 24-hour `HH:MM` with two digits each.
+_CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 
 class Result:
@@ -952,11 +958,85 @@ def read_number(text):
     return value if value not in (float("inf"), float("-inf")) else None
 
 
-def vault_edits(fields, item, record):
-    """Give (override, keys) for the vault edits of `status` and `weight` in one note (plan decision
-    4). fields are the note fields, item is the item of course_view(), and record is the snapshot
-    record of the note. override has the fields for set_override(), and keys has the note keys that
-    give them.
+def _iso_date(text):
+    """zn IsValidISODate: True for a real date `YYYY-MM-DD`."""
+    if not _DATE.fullmatch(text):
+        return False
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _date_time_range(text):
+    """zn parseDateTimeRange: give (date, start, end, ok) of a value `YYYY-MM-DD`,
+    `YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM-HH:MM`. ok is True only for one of these forms, with an
+    end time that is later than the start time. date is "" when the value does not start with a
+    real date."""
+    if len(text) < 10 or not _iso_date(text[:10]):
+        return "", "", "", False
+    day, rest = text[:10], text[10:]
+    if rest == "":
+        return day, "", "", True
+    if rest[0] != "T":
+        return (day if rest.startswith(("-", "/", "..")) else ""), "", "", False
+    rest = rest[1:]
+    if _CLOCK.fullmatch(rest):
+        return day, rest, "", True
+    if len(rest) >= 6 and _CLOCK.fullmatch(rest[:5]) and rest[5] == "-":
+        start, tail = rest[:5], rest[6:]
+        if _CLOCK.fullmatch(tail) and tail > start:
+            return day, start, tail, True
+        return day, start, "", False
+    return day, "", "", False
+
+
+def read_due(value, key):
+    """Give the MACTrack due of a note value of `due` (task) or `when` (event), or None when the
+    bridge cannot read the value (AC27, AC28, AC66, AC67).
+
+    The result is `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM` with no zone, so parse_due() of server.py
+    reads it as local time (plan decision 13). The bridge reads only the values that zn reads with
+    no problem (zn SplitDateTime and ParseWhenValue):
+    - a date, or a date with a start time;
+    - a time range `YYYY-MM-DDTHH:MM-HH:MM` with an end after the start: the start time (AC67);
+    - for `when` only, a range of days `start/end`, with a date at the two ends or a date and time
+      at the two ends, and an end that is not before the start: the first date, with its start time
+      when it has one (AC67). zn reads a `due` with `/` as its date with no time, and as a value
+      that is not correct, so the bridge does not read it.
+    Each other value gives None, also a time that is not correct (`T25:00`) and `..`."""
+    if not isinstance(value, str):
+        return None
+    cut = value.find("/")
+    if key == "when" and cut >= 10:
+        day, start, end, ok = _date_time_range(value[:cut])
+        if not ok or end:
+            return None
+        to_day, to_start, to_end, to_ok = _date_time_range(value[cut + 1:])
+        if not to_ok or to_end or (start == "") != (to_start == ""):
+            return None
+        if (to_day < day) if not start else (f"{to_day}T{to_start}" <= f"{day}T{start}"):
+            return None
+    else:
+        day, start, _, ok = _date_time_range(value)
+        if not ok:
+            return None
+    return f"{day}T{start}" if start else day
+
+
+def has_repeat(fields):
+    """True when a note has a `repeat` key (AC33, AC70)."""
+    return "repeat" in fields
+
+
+def vault_edits(fields, item, record, fenced=True):
+    """Give (override, keys, refused) for the vault edits of the shared keys of one note (plan
+    decision 4). fields are the note fields, item is the item of course_view(), record is the
+    snapshot record of the note, and fenced is True when the frontmatter has its end fence. override
+    has the fields for set_override(), and keys has the note keys that give them. refused has a
+    pair (key, reason) for each `due` or `when` change that the run does not send (REFUSE_REPEAT,
+    REFUSE_UNREADABLE, REFUSE_PARTIAL); the run writes one log line for each.
 
     A key is a vault change only when the note value differs from the last note value in the
     snapshot. A record with no note value for the key gives no edit. Then:
@@ -966,12 +1046,18 @@ def vault_edits(fields, item, record):
       finished is no edit (AC24, AC25). An item with a mark gets no `done` edit (AC26).
     - `weight`: a decimal number gives a `weight` override (AC29). Each other value, and a removed
       key, gives no edit.
+    - `due` (task) and `when` (event): a value of read_due() gives a `due` override (AC27, AC28,
+      AC67). A value that read_due() cannot read gives no edit (AC66). A removed key gives a `due`
+      override of null, but only when the frontmatter has its end fence and the keys `mactrack_id`,
+      `course` and `kind` (AC68, risk R8). A key with no value is not a removed key.
+    - A note with a `repeat` key gives no `due` edit and no `done` edit (AC33, AC70).
     A value that is the same as the current MACTrack value is no edit. The owned keys and `title`
     never give an edit (AC30, AC60, AC76)."""
-    override, keys = {}, []
+    override, keys, refused = {}, [], []
     entries = record.get("keys")
     if not isinstance(entries, dict):
-        return override, keys
+        return override, keys, refused
+    repeat = has_repeat(fields)
     for key in EDIT_KEYS:
         if key not in _shared_keys(is_event(item)):
             continue
@@ -982,7 +1068,7 @@ def vault_edits(fields, item, record):
         if value == entry["note"]:
             continue
         if key == "status":
-            if value is None:
+            if value is None or repeat:
                 continue
             if finished(value):
                 want = True
@@ -993,13 +1079,30 @@ def vault_edits(fields, item, record):
             if _same(want, _mt_value(item, key)) or item.get("mark") is not None:
                 continue
             override["done"] = want
+        elif key in ("due", "when"):
+            if repeat:
+                refused.append((key, REFUSE_REPEAT))
+                continue
+            if key not in fields:
+                if not fenced or not all(k in fields for k in OWNED_FOR_REMOVE):
+                    refused.append((key, REFUSE_PARTIAL))
+                    continue
+                want = None
+            else:
+                want = read_due(first(fields[key]), key)
+                if want is None:
+                    refused.append((key, REFUSE_UNREADABLE))
+                    continue
+            if _same(want, _mt_value(item, key)):
+                continue
+            override["due"] = want
         else:
             number = read_number(value)
             if number is None or _same(number, _mt_value(item, key)):
                 continue
             override["weight"] = number
         keys.append(key)
-    return override, keys
+    return override, keys, refused
 
 
 def _keep(key, n, item, record):
@@ -1008,14 +1111,21 @@ def _keep(key, n, item, record):
 
     A key that sent an edit in this run keeps the vault value. A `status` stays while it agrees
     with the MACTrack `done` value: a finished status for a done item, another status for an item
-    that is not done (AC24, AC25, AC26). A `weight` stays while the MACTrack value is the same as
-    the last MACTrack value in the snapshot. Thus a value that the run refused stays in the note
-    until MACTrack changes."""
+    that is not done (AC24, AC25, AC26). A `weight`, a `due` and a `when` stay while the MACTrack
+    value is the same as the last MACTrack value in the snapshot. Thus a value that the run refused
+    stays in the note until MACTrack changes (AC66, AC69, plan ambiguity A7). The same applies to the
+    `status` of a note with `repeat` (AC70), but not for an item with a mark (AC26). A removed `due`
+    or `when` that the run refused (AC68) does not stay: the note gets the MACTrack due again."""
     if key in n.get("edited", ()):
         return True
+    if key in n.get("restore", ()):
+        return False
     if key == "status":
         value = _note_value(n["fields"], key)
-        return value is not None and finished(value) == _mt_value(item, key)
+        if value is not None and finished(value) == _mt_value(item, key):
+            return True
+        if not has_repeat(n["fields"]) or item.get("mark") is not None:
+            return False
     entries = record.get("keys")
     entry = entries.get(key) if isinstance(entries, dict) else None
     if not isinstance(entry, dict) or "note" not in entry:
@@ -1116,7 +1226,8 @@ def _course_text(text, code, course, path):
 
 def _read_notes(dirs, found, skipped):
     """Read each `.md` file of the scan. Give the list of notes: dicts with `path`, `text`,
-    `fields` and `st` (the os.fstat result of read_note()). A note that read_note() skips, or whose frontmatter the reader cannot read (AC71),
+    `fields`, `fenced` (the frontmatter has its end fence) and `st` (the os.fstat result of
+    read_note()). A note that read_note() skips, or whose frontmatter the reader cannot read (AC71),
     goes into skipped with one log line."""
     notes = []
     for f in found.files:
@@ -1133,12 +1244,12 @@ def _read_notes(dirs, found, skipped):
             skipped.add(f.path)
             continue
         try:
-            fields = read(note.text)[0]
+            fields, fenced = read(note.text)
         except FrontmatterError:
             log.warning("zennotes: skipped note %s, frontmatter that the reader cannot read", show(f.path))
             skipped.add(f.path)
             continue
-        notes.append({"path": f.path, "text": note.text, "fields": fields, "st": note.st})
+        notes.append({"path": f.path, "text": note.text, "fields": fields, "fenced": fenced, "st": note.st})
     return notes
 
 
@@ -1162,7 +1273,8 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     error True (AC101).
 
     The edits from the vault (plan decision 4): for each note with a snapshot record, vault_edits()
-    gives the edits of `status` and `weight`. The run sends them to set_override(), one call for
+    gives the edits of `status`, `due`, `when` and `weight`, and the refused `due` edits, each with
+    one log line (AC33, AC66, AC68). The run sends them to set_override(), one call for
     each item, before it writes a note (AC34). It writes one log line for each override, with the
     `mactrack_id` and the key name, and with no value (AC94). Then it gets view() again, so the
     notes get the values with the overrides. A note keeps the vault value of a key with an edit, a
@@ -1325,7 +1437,17 @@ def _run(dirs, view, set_override, snap, state, marker, result):
         rec = records.get(n["mid"]) if n is not None and state == "ok" else None
         if not isinstance(rec, dict):
             continue
-        override, keys = vault_edits(n["fields"], it, rec)
+        override, keys, refused = vault_edits(n["fields"], it, rec, n["fenced"])
+        for key, why in refused:
+            if why == REFUSE_REPEAT:
+                log.warning("zennotes: no due override from item %s, key %s: the note has a repeat key", n["mid"], key)
+            elif why == REFUSE_UNREADABLE:
+                log.warning("zennotes: no due override from item %s, key %s: a value that MACTrack cannot read",
+                            n["mid"], key)
+            else:
+                log.warning("zennotes: no due override from note %s, key %s removed: the frontmatter has no end "
+                            "fence or no mactrack_id, course or kind", show(n["path"]), key)
+                n.setdefault("restore", []).append(key)
         if not override:
             continue
         try:
