@@ -8813,16 +8813,18 @@ def test_bridge_keeps_user_bytes():
             user = want.replace("\r\n", "\n")
 
 
-# MCT-003 AC20 run part — each note goes through a temporary file in its folder and os.replace with
-# the same folder descriptor for the two names; no temporary file stays, also after a failed rename
+# MCT-003 AC20 run part — each note goes through a temporary file in its folder: a new note with
+# os.link (AC61), an existing note with os.replace, each with the same folder descriptor for the two
+# names; no temporary file stays, also after a failed rename
 def test_bridge_no_temp_left():
     with local_zone("EST5"), bridge_env() as b:
         b.ingest("avenue", BR_ITEMS)
-        with record_calls("replace") as replaces:
+        with record_calls("link") as links, record_calls("replace") as replaces:
             result = b.run()
         assert result.error is False
-        notes = [c for c in replaces.calls if str(c[0][0]).startswith(".mactrack-")]
-        assert len(notes) == len(result.written) == len(BR_ITEMS) + 1, (replaces.calls, result.written)
+        assert not [c for c in replaces.calls if str(c[0][0]).startswith(".mactrack-")], replaces.calls
+        notes = [c for c in links.calls if str(c[0][0]).startswith(".mactrack-")]
+        assert len(notes) == len(result.written) == len(BR_ITEMS) + 1, (links.calls, result.written)
         for args, kw in notes:
             assert args[0].endswith(".tmp") and "/" not in args[1], args
             assert isinstance(kw.get("src_dir_fd"), int) and kw["src_dir_fd"] == kw["dst_dir_fd"], kw
@@ -8848,6 +8850,50 @@ def test_bridge_no_temp_left():
         written = b.run().written
         assert sorted(written) == ["MATH 1ZA3/Lab 2.md", "MATH 1ZA3/MATH 1ZA3.md"], written
         assert note_fields(note)["weight"] == ["9"]
+
+
+# MCT-003 AC61 (review of Step 10) — a program makes a file at the free name of a new note after
+# free_name() and before the write: the bridge does not write over that file, no temporary file stays,
+# the log has one line, and the next run puts the note at the next free name
+def test_bridge_new_note_race():
+    import os as os_mod
+
+    with local_zone("EST5"), bridge_env() as b:
+        b.ingest("avenue", [i for i in BR_ITEMS if i["source_id"] == "l1"])
+        user = b"fake-user text\n"
+        made = []
+        real = {n: getattr(os_mod, n) for n in ("replace", "link")}
+
+        def racer(name):
+            def call(src, dst, *args, **kw):
+                if str(src).startswith(".mactrack-") and dst == "Lab 2.md" and not made:
+                    fd = os_mod.open(dst, os_mod.O_WRONLY | os_mod.O_CREAT | os_mod.O_EXCL, 0o644,
+                                     dir_fd=kw["dst_dir_fd"])
+                    os_mod.write(fd, user)
+                    os_mod.close(fd)
+                    made.append(dst)
+                return real[name](src, dst, *args, **kw)
+            return call
+
+        for n in real:
+            setattr(os_mod, n, racer(n))
+        try:
+            with capture_log() as log:
+                result = b.run()
+        finally:
+            for n, f in real.items():
+                setattr(os_mod, n, f)
+        assert made == ["Lab 2.md"], made
+        lab = b.bridge / "MATH 1ZA3" / "Lab 2.md"
+        assert lab.read_bytes() == user, "the bridge wrote over the file of another program"
+        assert bridge_temps(b.vault) == [], bridge_temps(b.vault)
+        assert len(log_lines(log, "Lab 2.md")) == 1 and "fake-" not in log.text(), log.text()
+        assert result.error is False and "MATH 1ZA3/Lab 2.md" not in result.written, result.written
+        # The next run finds the name taken and writes the note at the next free name.
+        written = b.run().written
+        assert "MATH 1ZA3/Lab 2 (2).md" in written, written
+        assert lab.read_bytes() == user
+        assert note_fields(b.bridge / "MATH 1ZA3" / "Lab 2 (2).md")["mactrack_id"] == [str(b.ids()["l1"])]
 
 
 # MCT-003 AC21 — no file of the bridge folder contains the value of token.txt or a cookie value of

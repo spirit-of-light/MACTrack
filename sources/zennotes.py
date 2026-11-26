@@ -247,9 +247,11 @@ def open_root(vault, folder):
     return fd
 
 
-def write_atomic(dir_fd, name, text):
+def write_atomic(dir_fd, name, text, new=False):
     """Write text (UTF-8) as the file `name` in the folder of dir_fd, through a temporary file in the
-    same folder and a rename (AC20).
+    same folder and a rename (AC20). With new, the name must be free: os.link puts the temporary file
+    at the name and gives FileExistsError when another program made an entry there after free_name()
+    (AC61), so the bridge never writes over it; then the temporary file is removed.
 
     The temporary file is .mactrack-<random>.tmp, made with O_CREAT | O_EXCL | O_NOFOLLOW. os.replace
     uses dir_fd for the two names, so the rename stays in the opened folder (AC97). A rename puts a
@@ -278,7 +280,11 @@ def write_atomic(dir_fd, name, text):
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        if new:
+            os.link(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+            os.unlink(temp, dir_fd=dir_fd)
+        else:
+            os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
             os.unlink(temp, dir_fd=dir_fd)
@@ -938,13 +944,17 @@ def _remember(record, item, path, final, title):
         record["keys"][key]["note"] = values[0] if values else None
 
 
-def _write(dirs, path, text, result):
+def _write(dirs, path, text, result, new=False):
     """Write the note at the relative path through write_atomic() in its folder. Give True on
-    success. A name that is not a regular file is a skip with one log line (AC16, AC63). Each other
-    OSError is an error of the run, with one log line. A log line has the path and the error type
-    only (AC41)."""
+    success. A name that is not a regular file is a skip with one log line (AC16, AC63). A new note
+    whose name another program took after free_name() is a skip with one log line; the next run
+    gives the next free name (AC61). Each other OSError is an error of the run, with one log line.
+    A log line has the path and the error type only (AC41)."""
     try:
-        write_atomic(dirs.get(path[:-1]), path[-1], text)
+        write_atomic(dirs.get(path[:-1]), path[-1], text, new=new)
+    except FileExistsError:
+        log.warning("zennotes: skipped new note %s, another program made a file at the name", show(path))
+        return False
     except OSError as e:
         if e.errno == errno.EEXIST:
             log.warning("zennotes: skipped note %s, not a regular file", show(path))
@@ -1125,6 +1135,7 @@ def _run(dirs, view, snap, state, marker, result):
             continue
         mine = sorted((n for n in course_notes if n["code"] == code),
                       key=lambda n: (snap["courses"].get(code) != _rel(n["path"]), n["path"]))
+        made = not mine  # a new course note: its name must still be free at the write (AC61)
         if mine:
             n = mine[0]
             path, text = n["path"], n["text"]
@@ -1146,7 +1157,7 @@ def _run(dirs, view, snap, state, marker, result):
         except ValueError as e:
             log.warning("zennotes: skipped course note %s: %s", show(path), type(e).__name__)
             continue
-        if new == text or _write(dirs, path, new, result):
+        if new == text or _write(dirs, path, new, result, new=made):
             snap["courses"][code] = _rel(path)
 
     for it in items:
@@ -1225,7 +1236,7 @@ def _new_note(dirs, it, records, item_of, marker, result, skipped):
         log.warning("zennotes: skipped the note of item %d: %s", it["id"], type(e).__name__)
         return
     path = (folder, name)
-    if not _write(dirs, path, text, result):
+    if not _write(dirs, path, text, result, new=True):
         return
     for mid in [m for m in records if item_of(m) is it]:
         del records[mid]
