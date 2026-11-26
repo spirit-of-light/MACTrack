@@ -841,19 +841,23 @@ class Server(ThreadingHTTPServer):
     def locked_bridge(self):
         """Do one bridge run, self.bridge(), while the caller holds sync.lock (MCT-003 AC47).
 
-        After a run with no exception, the poll records the bridge folder again, so the writes of the
-        run start no poll run (AC51, AC52). After an exception, the poll keeps its old state, so the
+        After a run with no exception, the poll base is the poll state of the run (Result.poll): the
+        mtimes that the run read and the mtimes of its writes. Thus the writes of the run start no
+        poll run (AC51, AC52), and a user save during the run starts one. A run with no poll state
+        (no scan) gives a new poll scan. After an exception, the poll keeps its old state, so the
         next poll starts a run again (AC118). bridge_error() writes the exception type only (AC41)."""
         done = []
 
         def run():
             result = self.bridge()
-            done.append(True)
+            done.append(result)
             return result
         bridge_error(run)
         if done and self.poll_stop is not None:
+            state = getattr(done[0], "poll", None)
             try:
-                state = self.poll_scan()
+                if state is None:
+                    state = self.poll_scan()
             except Exception as e:
                 log.error("zennotes: poll scan failed: %s", type(e).__name__)
                 return

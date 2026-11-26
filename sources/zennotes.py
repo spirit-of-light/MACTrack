@@ -222,13 +222,14 @@ def open_dir(parent_fd, name, make=False):
     return os.open(name, DIR_FLAGS, dir_fd=parent_fd)
 
 
-def open_root(vault, folder):
+def open_root(vault, folder, make=True):
     """Open the bridge folder and give its descriptor. The caller closes it.
 
     vault is the real path of the vault (Config.vault), and folder is the tuple of components of the
     bridge folder (Config.folder) or a folder value for check_folder(). The vault is opened with
-    O_DIRECTORY | O_NOFOLLOW, then each component with open_dir(make=True) relative to the descriptor
-    of its parent, so an absent component is made. A component that is a symbolic link, in the vault
+    O_DIRECTORY | O_NOFOLLOW, then each component with open_dir(make=make) relative to the descriptor
+    of its parent, so an absent component is made. With make=False, an absent component gives
+    FileNotFoundError. A component that is a symbolic link, in the vault
     or out of it, gives an OSError, and no folder is made below it (AC16, AC17, AC97). A platform
     with no dir_fd access gives an OSError, so the bridge never writes through a path."""
     if not DIR_FD_OK:
@@ -241,7 +242,7 @@ def open_root(vault, folder):
     fd = os.open(vault, DIR_FLAGS)
     try:
         for part in parts:
-            child = open_dir(fd, part, make=True)
+            child = open_dir(fd, part, make=make)
             os.close(fd)
             fd = child
     except BaseException:
@@ -258,7 +259,7 @@ class ChangedError(OSError):
     """write_atomic() does not replace a file that changed after the run read it."""
 
 
-def write_atomic(dir_fd, name, text, new=False, expect=None):
+def write_atomic(dir_fd, name, text, new=False, expect=None, mtimes=None):
     """Write text (UTF-8) as the file `name` in the folder of dir_fd, through a temporary file in the
     same folder and a rename (AC20). With new, the name must be free: os.link puts the temporary file
     at the name and gives FileExistsError when another program made an entry there after free_name()
@@ -270,7 +271,8 @@ def write_atomic(dir_fd, name, text, new=False, expect=None):
     other links of a hard-linked file. A symbolic link or another entry that is not a regular file at
     the name gives an OSError before the write. A regular file with no write permission for its
     owner gives ReadOnlyError before the write: a rename can replace a read-only file, but the user
-    made the file read-only, so the bridge does not change it (spec F5). The new file of an existing
+    made the file read-only, so the bridge does not change it (spec F5). When mtimes is a list, it
+    gets the st_mtime_ns of the written file (the rename and the link do not change it). The new file of an existing
 name gets the permission bits of the old file, so a note with mode 0600 keeps it. expect is the
 stat result of the read of the file (Note.st), or None. Just before the rename, a file whose st_ino,
 st_size or st_mtime_ns is not the same as in expect gives ChangedError: a program (for example the
@@ -303,6 +305,7 @@ editor of the user) saved the file after the read, and the rename does not remov
             while view:
                 view = view[os.write(fd, view):]
             os.fsync(fd)
+            mtime = os.fstat(fd).st_mtime_ns
         finally:
             os.close(fd)
         if new:
@@ -321,6 +324,8 @@ editor of the user) saved the file after the read, and the rename does not remov
         except OSError:
             pass
         raise
+    if mtimes is not None:
+        mtimes.append(mtime)
 
 
 def free_name(dir_fd, name, owned=()):
@@ -464,8 +469,12 @@ def poll_state(root):
 
     The state comes from one quiet scan(), so it has exactly one _lstat() call for each entry, and
     it reads no note. Two states are equal when no mtime changed and no file was added or removed.
-    open_root() makes an absent bridge folder, as a run does."""
-    fd = open_root(root.vault, root.folder)
+    The poll makes no folder: an absent bridge folder gives an empty state, as the first run gives
+    for the folder that it makes."""
+    try:
+        fd = open_root(root.vault, root.folder, make=False)
+    except FileNotFoundError:
+        return {}
     try:
         found = scan(fd, quiet=True)
     finally:
@@ -938,11 +947,15 @@ _CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 class Result:
     """The result of run(). error is True when the run had an error (plan decision 8). written is
-    the list of the relative paths (text) of the notes that the run wrote, in write order."""
+    the list of the relative paths (text) of the notes that the run wrote, in write order. poll is
+    the poll base after the run (AC52), as poll_state() gives it, or None when the run did not scan:
+    the mtime of each file of the scan of the run, and the mtime of each note that the run wrote.
+    Thus a user save after the scan of the run is a change for the next poll."""
 
     def __init__(self):
         self.error = False
         self.written = []
+        self.poll = None
 
 
 class _Dirs:
@@ -1391,7 +1404,8 @@ def _write(dirs, path, text, result, new=False, expect=None):
     the read) is a skip with one log line; the next run reads it again. Each other OSError is an error of the run, with one log line.
     A log line has the path and the error type only (AC41)."""
     try:
-        write_atomic(dirs.get(path[:-1]), path[-1], text, new=new, expect=expect)
+        mtimes = []
+        write_atomic(dirs.get(path[:-1]), path[-1], text, new=new, expect=expect, mtimes=mtimes)
     except ChangedError:
         log.warning("zennotes: skipped note %s, it changed after the read; the next run reads it again", show(path))
         return False
@@ -1409,6 +1423,8 @@ def _write(dirs, path, text, result, new=False, expect=None):
             result.error = True
         return False
     result.written.append(_rel(path))
+    if result.poll is not None:
+        result.poll[tuple(path)] = mtimes[0]
     return True
 
 
@@ -1654,6 +1670,7 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
     if found.error:
         result.error = True
         return False
+    result.poll = {f.path: f.st.st_mtime_ns for f in found.files}
     got = _view(view, result)
     if got is None:
         return False

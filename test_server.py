@@ -11934,6 +11934,54 @@ def test_bridge_no_record_title_kept():
             assert all_overrides(b) == {}, case
 
 
+# MCT-003 review fix 8 (AC52) — a user save during a run, in a note that the run does not write, starts
+# a poll run: the poll base after the run has the mtimes that the run read and the mtimes of its own
+# writes, not a new scan; the writes of the run start no poll run; poll_state() makes no bridge folder
+def test_poll_base_from_run():
+    from sources import zennotes as zn
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:2])
+        with capture_log():
+            assert b.run().error is False
+        ids = b.ids()
+        runs = []
+
+        def run():
+            runs.append(1)
+            return b.run()
+        with InProcess() as s:
+            s.srv.bridge = run
+            t = poll_started(s, 3600)  # the test calls poll_once() itself
+            # The writes of a run start no poll run.
+            b.ingest("avenue", [dict(BR_TASKS[0], weight=5), BR_TASKS[1]])
+            with capture_log():
+                s.srv.locked_bridge()
+            assert runs == [1] and note_fields(task_note(b, 1))["weight"] == ["5"]
+            assert s.srv.poll_once() is False and runs == [1]
+            # The user saves Task 2 while the run writes Task 1.
+            saved = []
+
+            def save(dir_fd, name):
+                if name == "Task 1.md" and not saved:
+                    saved.append(name)
+                    edit_note_later(task_note(b, 2), weight=9)
+            b.ingest("avenue", [dict(BR_TASKS[0], weight=6), BR_TASKS[1]])
+            with replace_attr(zn, "_before_write", save), capture_log():
+                s.srv.locked_bridge()
+            assert saved and runs == [1, 1] and weight_override(b, ids["k2"]) is None
+            with capture_log():
+                assert s.srv.poll_once() is True
+            assert runs == [1, 1, 1] and weight_override(b, ids["k2"]) == 9
+            assert s.srv.poll_once() is False
+            s.srv.stop_poll()
+        assert not t.is_alive()
+    # poll_state() of a vault with no bridge folder is an empty state, and it makes no folder.
+    with vault_env() as v:
+        config, _ = zn.config()
+        assert zn.poll_state(config) == {} and list(v.vault.iterdir()) == []
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
