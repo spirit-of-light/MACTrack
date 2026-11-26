@@ -1133,6 +1133,8 @@ def _run(dirs, view, snap, state, marker, result):
             if isinstance(rec_path, str) and rec_path and _under(tuple(rec_path.split("/")), skipped):
                 continue
             folder = course_folder(code)
+            if (folder,) in skipped:
+                continue  # the scan wrote the one log line of the link (AC16, AC63)
             try:
                 fd = dirs.get((folder,), make=True)
                 path, text = (folder, free_name(fd, folder)), ""
@@ -1152,7 +1154,7 @@ def _run(dirs, view, snap, state, marker, result):
         if n is not None:
             _update_note(dirs, n, it, records, state, foreign, marker, result)
         elif it["id"] not in kept:
-            _new_note(dirs, it, records, item_of, marker, result)
+            _new_note(dirs, it, records, item_of, marker, result, skipped)
 
     # The note of a deleted item stays, with `mactrack_missing: true` (AC14).
     for n in gone:
@@ -1200,10 +1202,16 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
     records[mid] = record
 
 
-def _new_note(dirs, it, records, item_of, marker, result):
+def _new_note(dirs, it, records, item_of, marker, result, skipped):
     """Make the note of an item with no note in its course folder (AC1-AC9, AC15, AC61), and give
-    it a new snapshot record. The old records of the item go away, because their notes are gone."""
+    it a new snapshot record. The old records of the item go away, because their notes are gone.
+
+    A course folder that the scan skipped (a symbolic link, or a folder that it could not open) gets
+    no note and no second log line (AC16, AC63). free_name() gives a name that no entry has, so the
+    new note never goes over a file that the bridge did not make or through a link (AC61)."""
     folder = course_folder(it.get("course"))
+    if (folder,) in skipped:
+        return
     try:
         fd = dirs.get((folder,), make=True)
         name = free_name(fd, file_name(it.get("title"), it["id"]))

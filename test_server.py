@@ -8910,6 +8910,260 @@ def test_bridge_course_note_run():
         assert new == head + before + "\n".join([zn.INFO_START, "```", "Room: T13 107", "```", zn.INFO_END]) + "\n" + after, new
 
 
+def outside_dir(prefix="outside-"):
+    """MCT-003 Step 10: make a folder below TEST_HOME and out of each vault, with one file in it."""
+    outside = Path(tempfile.mkdtemp(prefix=prefix, dir=TEST_HOME))
+    (outside / "Note.md").write_bytes(b"---\nmactrack_id: 1\n---\noutside note\n")
+    return outside
+
+
+def all_names(folder):
+    """Give each relative path below folder as a tuple of components, with no link followed."""
+    return sorted(tuple(Path(p).parts) for p in tree_state(folder))
+
+
+# MCT-003 AC15 run part — titles and course names with `/`, `\` and `..` give notes in course
+# folders directly below the bridge folder, and the run makes no file or folder out of it
+def test_bridge_unsafe_titles():
+    import server
+
+    titles = ["../../fake-up", "a/b/c", "a\\b", "..", "x/../../y", "/fake-abs", ".hidden"]
+    with bridge_env() as b:
+        b.ingest("avenue", [{"source_id": f"u{n}", "course": BR_COURSE, "title": t} for n, t in enumerate(titles)])
+        manual = [("../.. fake-c", "../fake-m"), ("a/b fake-c", "Lab/1"), ("..\\.. fake-c", "..\\x")]
+        for course, title in manual:
+            server.create_item(str(b.db), {"course": course, "title": title})
+        outer = {p: sorted(os.listdir(p)) for p in (TEST_HOME, b.vault.parent)}
+        result = b.run()
+        assert result.error is False, result
+        for p, names in outer.items():
+            assert sorted(os.listdir(p)) == names, (p, os.listdir(p))
+        assert os.listdir(b.vault) == ["MACTrack"], os.listdir(b.vault)
+        names = all_names(b.bridge)
+        for parts in names:
+            assert len(parts) <= 2 and not any(x in (".", "..") or "\\" in x or x.startswith(".") for x in parts), parts
+            kind = "dir" if (b.bridge.joinpath(*parts)).is_dir() else "file"
+            assert (kind, len(parts)) in (("dir", 1), ("file", 2)), parts
+            assert not b.bridge.joinpath(*parts).is_symlink(), parts
+        files = [p for p in names if len(p) == 2]
+        assert len(files) == len(titles) + len(manual) + 4, files  # 4 course notes
+        # The course notes have no `title`; each item note has the title of its item.
+        found = sorted(t for p in files for t in note_fields(b.bridge.joinpath(*p)).get("title", []))
+        assert found == sorted(titles + [t for _, t in manual]), found
+        # A second run writes nothing and makes nothing.
+        assert b.run().written == [] and all_names(b.bridge) == names
+
+
+# MCT-003 AC16, AC63 — a symbolic link to a file and to a folder, inside and outside the bridge
+# folder, a course folder that is a link, a note that the user changed to a link, and a bridge folder
+# that is a link: the run reads and writes nothing through a link, writes one log line for each link,
+# and no file outside the bridge folder changes
+def test_bridge_symlinks():
+    from sources import zennotes as zn
+
+    outside = outside_dir()
+    (outside / "dir").mkdir()
+    (outside / "dir" / "Inner.md").write_text("inner\n")
+    (outside / "chem").mkdir()
+    with local_zone("EST5"), bridge_env() as b:
+        (b.vault / "Vault note.md").write_text("vault note\n")
+        course = b.bridge / "MATH 1ZA3"
+        course.mkdir(parents=True)
+        (course / "Homework 3.md").symlink_to(outside / "Note.md")
+        (b.bridge / "CHEM 1A03").symlink_to(outside / "chem", target_is_directory=True)
+        items = BR_ITEMS + [{"source_id": "c1", "course": "CHEM_1A03_y", "title": "Lab 5", "weight": 3}]
+        b.ingest("avenue", items)
+        before = tree_state(outside)
+        vault_note = tree_state(b.vault)["Vault note.md"]
+        with capture_log() as log:
+            result = b.run()
+        assert result.error is False, log.text()
+        # The new note of Homework 3 has the first free name; the link keeps its target.
+        assert os.readlink(course / "Homework 3.md") == str(outside / "Note.md")
+        assert note_fields(course / "Homework 3 (2).md")["title"] == ["Homework 3"]
+        assert not any(w.startswith("CHEM 1A03/") for w in result.written), result.written
+        for name in ("'MATH 1ZA3/Homework 3.md'", "'CHEM 1A03'"):
+            assert len(log_lines(log, name)) == 1, (name, log.text())
+        assert len(log.records) == 2, log.text()
+        assert tree_state(outside) == before, tree_state(outside)
+
+        # The user changes notes to links, and adds links to files and folders.
+        (course / "Lab 2.md").unlink()
+        (course / "Lab 2.md").symlink_to(outside / "Note.md")
+        (course / "in-file.md").symlink_to(course / "Quiz 1.md")
+        (course / "out-file.md").symlink_to(b.vault / "Vault note.md")
+        (b.bridge / "OutDir").symlink_to(outside / "dir", target_is_directory=True)
+        (b.bridge / "InDir").symlink_to(course, target_is_directory=True)
+        links = {"MATH 1ZA3/Homework 3.md", "MATH 1ZA3/Lab 2.md", "MATH 1ZA3/in-file.md",
+                 "MATH 1ZA3/out-file.md", "OutDir", "InDir", "CHEM 1A03"}
+        targets = {n: os.readlink(b.bridge / n) for n in links}
+        b.ingest("avenue", [dict(i, weight=(i.get("weight") or 0) + 1) for i in items])
+        reads = []
+        real_read = zn.read_note
+
+        def read_note(dir_fd, name, path=None):
+            reads.append(tuple(path))
+            return real_read(dir_fd, name, path)
+
+        with replace_attr(zn, "read_note", read_note), record_calls("open") as opens, capture_log() as log:
+            result = b.run()
+        assert result.error is False, log.text()
+        assert {n: os.readlink(b.bridge / n) for n in links} == targets
+        assert tree_state(outside) == before, tree_state(outside)
+        assert tree_state(b.vault)["Vault note.md"] == vault_note
+        link_names = {n.split("/")[-1] for n in links}
+        assert not [r for r in reads if "/".join(r) in links], reads
+        assert not [a for a, _ in opens.calls if a and a[0] in link_names], opens.calls
+        for name in links:
+            assert len(log_lines(log, repr(name))) == 1, (name, log.text())
+        assert len(log.records) == len(links), log.text()
+        # The other notes get the MACTrack values; the item of the note that became a link gets no
+        # second note, and nothing is made below a link.
+        assert "MATH 1ZA3/Quiz 1.md" in result.written and "MATH 1ZA3/Homework 3 (2).md" in result.written
+        assert not (course / "Lab 2 (2).md").exists() and not [w for w in result.written if "Lab 2" in w]
+        assert not any(w.split("/")[0] in ("OutDir", "InDir", "CHEM 1A03") for w in result.written), result.written
+        assert note_fields(course / "Quiz 1.md")["weight"] == ["11"]
+
+    # A bridge folder that is a link, and a bridge folder below a link: an error, one log line, and
+    # no file changes.
+    for folder, link in (("MACTrack", "MACTrack"), ("School/Bridge", "School")):
+        with bridge_env(folder=folder) as b:
+            (b.vault / link).symlink_to(outside / "dir", target_is_directory=True)
+            b.ingest("avenue", BR_ITEMS[:2])
+            vault = tree_state(b.vault)
+            with capture_log() as log:
+                result = b.run()
+            assert result.error is True and result.written == [], (folder, result.written)
+            assert len(log.records) == 1, (folder, log.text())
+            assert tree_state(outside) == before and tree_state(b.vault) == vault, folder
+            assert not b.snapshot.exists(), folder
+
+
+# MCT-003 AC17, AC50 run part — a bridge folder value that is absolute, that has `..`, or that goes
+# out of the vault through a link: no file in the vault changes, the log has one line, error is true
+def test_bridge_bad_folder_run():
+    outside = outside_dir()
+    for value in ("/fake-abs", "../fake-x", "fake-a/../../fake-x", "..", "Out/fake-sub"):
+        with bridge_env(folder=value) as b:
+            if value.startswith("Out/"):
+                (b.vault / "Out").symlink_to(outside, target_is_directory=True)
+            b.ingest("avenue", BR_ITEMS[:2])
+            # The state directory can exist after the run; zennotes.json does not.
+            before = {p: tree_state(p) for p in (b.vault.parent, outside)}
+            db = (b.db.read_bytes(), b.db.stat().st_mtime_ns)
+            top = sorted(os.listdir(TEST_HOME))
+            with record_callbacks() as cb, capture_log() as log:
+                result = b.run()
+            assert result is not None and result.error is True and result.written == [], value
+            assert len(log.records) == 1 and "fake" not in log.text(), (value, log.text())
+            for p, state in before.items():
+                assert tree_state(p) == state, (value, p)
+            assert sorted(os.listdir(TEST_HOME)) == top and not b.snapshot.exists(), value
+            assert (b.db.read_bytes(), b.db.stat().st_mtime_ns) == db, value
+            assert cb.overrides == [] and cb.created == [], value
+
+
+# MCT-003 AC61 — a file that the bridge did not make, and the note of another item, take a name; the
+# new note gets the first free ` (N)` name, and no byte or st_mtime_ns of a user file changes
+def test_bridge_name_conflict():
+    with bridge_env() as b:
+        course = b.bridge / "MATH 1ZA3"
+        course.mkdir(parents=True)
+        user = {"Lab 2.md": b"user lab\n", "Lab 2 (2).md": b"---\npriority: high\n---\nmine\n",
+                "MATH 1ZA3.md": b"# my course page\n", "Lab 2 (4).md": b"\r\n"}
+        for name, data in user.items():
+            (course / name).write_bytes(data)
+        before = {n: v for n, v in tree_state(course).items() if n in user}
+        b.ingest("avenue", [{"source_id": f"l{n}", "course": BR_COURSE, "title": "Lab 2", "weight": n}
+                            for n in (1, 2, 3)])
+        ids = b.ids()
+        result = b.run()
+        assert result.error is False
+        assert {n: v for n, v in tree_state(course).items() if n in user} == before
+        assert sorted(os.listdir(course)) == sorted(list(user) + ["Lab 2 (3).md", "Lab 2 (5).md",
+                                                                  "Lab 2 (6).md", "MATH 1ZA3 (2).md"])
+        got = {note_fields(course / n)["mactrack_id"][0] for n in ("Lab 2 (3).md", "Lab 2 (5).md", "Lab 2 (6).md")}
+        assert got == {str(ids[s]) for s in ("l1", "l2", "l3")}, got
+        assert note_fields(course / "MATH 1ZA3 (2).md")["mactrack_course"] == ["MATH 1ZA3"]
+        # A new item with the same title: the notes of the other items take their names.
+        b.ingest("avenue", [{"source_id": f"l{n}", "course": BR_COURSE, "title": "Lab 2", "weight": n}
+                            for n in (1, 2, 3, 4)])
+        result = b.run()
+        assert result.error is False and "MATH 1ZA3/Lab 2 (7).md" in result.written, result.written
+        assert note_fields(course / "Lab 2 (7).md")["mactrack_id"] == [str(b.ids()["l4"])]
+        # With no snapshot, the notes are found by `mactrack_id`, and no user file changes.
+        b.snapshot.unlink()
+        names = sorted(os.listdir(course))
+        assert b.run().error is False and sorted(os.listdir(course)) == names
+        assert {n: v for n, v in tree_state(course).items() if n in user} == before
+
+
+# MCT-003 AC97 run part, R5 — the test hook replaces a course folder with a link to a folder out of
+# the bridge folder after the run opened it; the run writes through the opened folder, and no file
+# out of the bridge folder exists or changes, also in the next runs
+def test_bridge_run_dir_swap():
+    from sources import zennotes as zn
+
+    outside = outside_dir()
+    assert zn._before_write is None, "the test hook is set at the start"
+    for first in (True, False):
+        with local_zone("EST5"), bridge_env() as b:
+            b.ingest("avenue", BR_ITEMS)
+            if not first:
+                assert b.run().error is False
+                b.ingest("avenue", [dict(i, weight=(i.get("weight") or 0) + 1) for i in BR_ITEMS])
+            before = tree_state(outside)
+            course, moved = b.bridge / "MATH 1ZA3", b.bridge / "MATH 1ZA3-moved"
+            calls = []
+
+            def swap(dir_fd, name):
+                calls.append(name)
+                if len(calls) == 1:
+                    os.rename(course, moved)
+                    course.symlink_to(outside, target_is_directory=True)
+            zn._before_write = swap
+            try:
+                result = b.run()
+            finally:
+                zn._before_write = None
+            assert result.error is False and len(calls) == len(result.written) == len(BR_ITEMS) + 1, (first, calls)
+            assert tree_state(outside) == before, (first, tree_state(outside))
+            assert course.is_symlink() and sorted(os.listdir(b.vault)) == ["MACTrack"], first
+            assert sorted(os.listdir(b.bridge)) == ["MATH 1ZA3", "MATH 1ZA3-moved"], os.listdir(b.bridge)
+            assert md_files(moved) == sorted(w.split("/", 1)[1] for w in result.written), (first, md_files(moved))
+            assert bridge_temps(b.bridge) == [] and bridge_temps(outside) == []
+            # The next run finds the notes in the moved folder, skips the link with one log line,
+            # and makes no note through the link and no second note.
+            b.ingest("avenue", BR_ITEMS + [dict(BR_ITEMS[0], source_id="q9", title="Quiz 9")])
+            with capture_log() as log:
+                result = b.run()
+            assert result.error is False, (first, log.text())
+            assert all(w.startswith("MATH 1ZA3-moved/") for w in result.written), (first, result.written)
+            assert md_files(moved) == sorted(n for n in md_files(moved) if "Quiz 9" not in n), md_files(moved)
+            assert len(log.records) == 1 and "'MATH 1ZA3'" in log.text(), (first, log.text())
+            assert tree_state(outside) == before, first
+
+
+# MCT-003 AC113 run part, R14 — MACTRACK_VAULT through a symbolic link: the notes are below the real
+# path, and the run opens, makes and renames no file through the link name
+def test_bridge_vault_through_link():
+    base = Path(tempfile.mkdtemp(prefix="vault-link-", dir=TEST_HOME))
+    (base / "real").mkdir()
+    (base / "link").symlink_to(base / "real", target_is_directory=True)
+    real = os.path.realpath(base / "real")
+    with local_zone("EST5"), bridge_env(vault=base / "link") as b:
+        b.ingest("avenue", BR_ITEMS)
+        with record_calls("open") as opens, record_calls("mkdir") as mkdirs, record_calls("replace") as replaces:
+            result = b.run()
+        assert result.error is False and len(result.written) == len(BR_ITEMS) + 1, result.written
+        assert md_files(Path(real) / "MACTrack") == sorted(result.written)
+        calls = [str(a[0]) for rec in (opens, mkdirs, replaces) for a, _ in rec.calls if a]
+        assert real in calls, calls
+        assert not [c for c in calls if c.startswith(str(base / "link"))], calls
+        # A path with `/` is the real path of the vault or a path in the state directory.
+        assert all(c == real or not c.startswith(str(base)) for c in calls if "/" in c), calls
+        assert os.readlink(base / "link") == str(base / "real") and sorted(os.listdir(base)) == ["link", "real"]
+
 
 if __name__ == "__main__":
     failed = 0
