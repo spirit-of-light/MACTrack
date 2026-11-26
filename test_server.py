@@ -11906,6 +11906,34 @@ def test_bridge_skipped_file_no_hide():
                 assert len([p for p in md_files(b.bridge) if "Quiz 1" in p]) == 1, (change, md_files(b.bridge))
 
 
+# MCT-003 review fix 7 (AC11, AC76, AC90) — with no snapshot record (an absent file, a bad file, or no
+# record for the note), a note keeps its `title`, also in later runs; a note with no `title` key gets
+# the MACTrack title, and later MACTrack titles go into it again
+def test_bridge_no_record_title_kept():
+    cases = [("absent", lambda b: b.snapshot.unlink()),
+             ("bad", lambda b: b.snapshot.write_text("{not json")),
+             ("no record", lambda b: b.snapshot.write_text(json.dumps(dict(b.snap(), items={}))))]
+    for case, change in cases:
+        with bridge_env() as b:
+            b.ingest("avenue", BR_TASKS[:2])
+            assert b.run().error is False
+            edit_note(task_note(b, 1), title="fake-user title")
+            edit_note(task_note(b, 2), remove=("title",))
+            change(b)
+            b.ingest("avenue", [dict(t, title=t["title"] + " new") for t in BR_TASKS[:2]])
+            for _ in range(2):
+                with capture_log():
+                    assert b.run().error is False, case
+                assert note_fields(task_note(b, 1))["title"] == ["fake-user title"], case
+                assert note_fields(task_note(b, 2))["title"] == ["Task 2 new"], case
+            b.ingest("avenue", [dict(t, title=t["title"] + " later") for t in BR_TASKS[:2]])
+            with capture_log():
+                assert b.run().error is False, case
+            assert note_fields(task_note(b, 1))["title"] == ["fake-user title"], case
+            assert note_fields(task_note(b, 2))["title"] == ["Task 2 later"], case
+            assert all_overrides(b) == {}, case
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:

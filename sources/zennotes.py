@@ -1605,7 +1605,8 @@ def run(root, view, set_override, create_item, snapshot_path, marker, readback=T
     values and the MACTrack values after the run, so a second run sends nothing (AC32).
 
     The title rule (AC11, AC76): the run writes a new MACTrack title only when the `title` of the
-    note is the last title that the bridge wrote, or when the note has no snapshot record. With the
+    note is the last title that the bridge wrote. For a note with no record of that title, the run
+    writes it only when the note has no `title` key. With the
     snapshot state `absent` or `bad`, no note has a record (AC90). With the state `foreign`, the run
     writes no shared key and no title into a note that exists, and does not write the snapshot
     (AC107). With a state other than `ok`, or for a note with no record, the run sends no override
@@ -1967,8 +1968,13 @@ def _update_note(dirs, n, it, records, state, foreign, marker, result):
         return
     # A note keeps the `mactrack_id` that the bridge wrote first (plan decision 5, AC12, AC30).
     set_["mactrack_id"] = _mid_value(mid)
-    # The title rule (AC11, AC76): a title that the user changed stays.
-    if rec is not None and isinstance(rec.get("title"), str) and first(fields.get("title", [])) != rec["title"]:
+    # The title rule (AC11, AC76): a title that the user changed stays. With no record of the last
+    # title that the bridge wrote (no record, or a snapshot of the state `absent` or `bad`), the
+    # note keeps its `title`, unless it is the MACTrack title; a note with no `title` key gets it.
+    if rec is not None and isinstance(rec.get("title"), str):
+        if first(fields.get("title", [])) != rec["title"]:
+            set_.pop("title")
+    elif "title" in fields and first(fields["title"]) != set_["title"]:
         set_.pop("title")
     # The edit rule (plan decision 4): a vault value that the run keeps is not written over. A note
     # with no record gets the MACTrack values (AC90).
