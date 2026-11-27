@@ -994,7 +994,8 @@ def migrate_items(c):
     drop the old table, rename the new table, make each index and trigger of the old table again, and
     set sqlite_sequence of `items` to the maximum id. The other tables do not change. The function
     examines the table again in the transaction, so a second call, also from a second process, does
-    nothing."""
+    nothing. If the old table has a column that ITEMS_COLUMNS does not have, the function writes one
+    log line and keeps the old table."""
     if _autoincrement(c):
         return
     level, c.isolation_level = c.isolation_level, None
@@ -1008,8 +1009,15 @@ def migrate_items(c):
                 c.execute("DROP TABLE IF EXISTS items_new")
                 c.execute("CREATE TABLE items_new" + ITEMS_COLUMNS)
                 new = [r[1] for r in c.execute("PRAGMA table_info(items_new)")]
-                cols = ", ".join(f'"{n}"' for n in (r[1] for r in c.execute("PRAGMA table_info(items)"))
-                                 if n in new)
+                old = [r[1] for r in c.execute("PRAGMA table_info(items)")]
+                lost = [n for n in old if n not in new]
+                if lost:
+                    # The rebuild would delete these columns and their data. Keep the old table.
+                    c.execute("ROLLBACK")
+                    log.warning("database: items has unknown columns %s; the AUTOINCREMENT "
+                                "migration did not occur", ", ".join(lost))
+                    return
+                cols = ", ".join(f'"{n}"' for n in old)
                 c.execute(f"INSERT INTO items_new ({cols}) SELECT {cols} FROM items")
                 c.execute("DROP TABLE items")
                 c.execute("ALTER TABLE items_new RENAME TO items")

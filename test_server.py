@@ -12170,6 +12170,30 @@ def test_items_migrate_failure():
     shutil.rmtree(d, ignore_errors=True)
 
 
+# MCT-003 review 3 fix 1 (AC130) — an old items table with a column that ITEMS_COLUMNS does not
+# have stays unchanged, and the start writes one log line
+def test_items_migrate_unknown_column():
+    import server
+
+    d = Path(tempfile.mkdtemp(dir=TEST_HOME))
+    db = d / "old.db"
+    old_db(db)
+    c = sqlite3.connect(db)
+    c.execute("ALTER TABLE items ADD COLUMN fake_extra TEXT")
+    c.execute("UPDATE items SET fake_extra = 'fake-value'")
+    c.commit()
+    c.close()
+    before = schema_dump(db)
+    for _ in range(2):
+        with capture_log() as log:
+            server.create_schema(str(db))
+        assert log_lines(log, "database:") == [
+            "database: items has unknown columns fake_extra; the AUTOINCREMENT migration did not occur"
+        ], log.text()
+        assert schema_dump(db) == before
+    shutil.rmtree(d, ignore_errors=True)
+
+
 # MCT-003 review 2 fix 1 (AC104, AC129) — an adopted item that the user deletes on the page does not
 # give its id to a new item: the new item gets its own note, and the run writes no line of a deleted
 # note for it
