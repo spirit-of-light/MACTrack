@@ -45,7 +45,9 @@ Send the pending edits from the vault to MACTrack
 ### Rollback procedure
 `tracker.db`, `zennotes.json` and the bridge folder belong together. Restore them together, from the same time. `zennotes.json` is in `~/.local/state/mactrack/` (or `$XDG_STATE_HOME/mactrack/`).
 
-Before the first bridge run:
+The first start of this version rebuilds the `items` table of `tracker.db` once. The server, `--sync` and `--zennotes` all do this.
+
+Before the first start of this version, and before the first bridge run:
 1. Stop the server.
 2. Copy `tracker.db` to a backup file.
 3. Copy `zennotes.json` to a backup file, if it exists.
