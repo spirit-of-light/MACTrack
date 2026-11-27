@@ -507,7 +507,7 @@ class Note(namedtuple("Note", "text st")):
     last read."""
 
 
-def read_note(dir_fd, name, path=None):
+def read_note(dir_fd, name, path=None, loose=None):
     """Read the note `name` in the folder of dir_fd, and give a Note, or None when the note is skipped.
 
     path is the relative path (a tuple of components) for the log lines; the default is (name,).
@@ -520,7 +520,10 @@ def read_note(dir_fd, name, path=None):
       st_size and st_mtime_ns of os.fstat before and after the read are the same, and the read
       gave st_size bytes;
     - a note that is not UTF-8 text.
-    The function reads at most MAX_NOTE_BYTES bytes in each read, and it writes nothing."""
+    When loose is a list, a skip after a read (AC103, not UTF-8 text) adds the read bytes to it as
+    text, with U+FFFD for each byte that is not UTF-8, so the caller can find the `mactrack_id` with
+    read_loose() (AC105). The function reads at most MAX_NOTE_BYTES bytes in each read, and it
+    writes nothing."""
     path = (name,) if path is None else tuple(path)
     try:
         _check_name(name)
@@ -554,6 +557,8 @@ def read_note(dir_fd, name, path=None):
         else:
             log.warning("zennotes: skipped note %s, it changed during %d reads", show(path),
                         MAX_READS)
+            if loose is not None:
+                loose.append(data.decode("utf-8", "replace"))
             return None
     finally:
         os.close(fd)
@@ -561,6 +566,8 @@ def read_note(dir_fd, name, path=None):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         log.warning("zennotes: skipped note %s, not UTF-8 text", show(path))
+        if loose is not None:
+            loose.append(data.decode("utf-8", "replace"))
         return None
     return Note(text, after)
 
@@ -1515,13 +1522,15 @@ def _agrees(key, fields, item):
     return _same(read_number(value), _mt_value(item, key))
 
 
-def _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids):
+def _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids, skipped_names):
     """Read each `.md` file of the scan. Give the list of notes: dicts with `path`, `text`,
     `fields`, `fenced` (the frontmatter has its end fence) and `st` (the os.fstat result of
     read_note()). A note that read_note() skips, or whose frontmatter the reader cannot read (AC71),
     goes into skipped with one log line. A folder that the run cannot open also goes into
-    skipped_dirs. For a note of AC71, skipped_ids gets its `mactrack_id` from read_loose(), so its
-    item keeps the note also with no snapshot record (AC105)."""
+    skipped_dirs. For a skipped note with a read text (AC71, AC103, not UTF-8 text), skipped_ids gets
+    its `mactrack_id` from read_loose(), so its item keeps the note also with no snapshot record or
+    after a move (AC105). For a skipped note with no read text (for example AC98, AC99),
+    skipped_names gets its file name."""
     notes = []
     for f in found.files:
         if not f.name.endswith(".md"):
@@ -1533,9 +1542,15 @@ def _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids):
             skipped.add(f.path[:-1])
             skipped_dirs.add(f.path[:-1])
             continue
-        note = read_note(fd, f.name, f.path)
+        loose = []
+        note = read_note(fd, f.name, f.path, loose)
         if note is None:
             skipped.add(f.path)
+            mid = first(read_loose(loose[0]).get("mactrack_id", [])) if loose else None
+            if mid:
+                skipped_ids.append(mid)
+            elif not loose:
+                skipped_names.add(f.name)
             continue
         try:
             fields, fenced = read(note.text)
@@ -1682,8 +1697,8 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
     items, courses = got
     foreign = state == "foreign"
     records = snap["items"]
-    skipped, skipped_dirs, skipped_ids = set(found.skipped), set(found.dirs), []
-    notes = _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids)
+    skipped, skipped_dirs, skipped_ids, skipped_names = set(found.skipped), set(found.dirs), [], set()
+    notes = _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids, skipped_names)
     folder_of = _course_folders(found.folders, skipped, course_key)
 
     # The identity of each note (plan decision 5).
@@ -1770,9 +1785,11 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
         gone = [oldest(lost[mid]) for mid in sorted(lost)]
         # An item whose note the run skipped keeps its note and its record: the run makes no second
         # note (AC105). kept has the items whose snapshot path the run skipped, and the items of the
-        # `mactrack_id` of a skipped note of AC71. hidden has the items whose snapshot path the scan
-        # did not find while the run skipped a folder: the user can have moved the note into a
-        # skipped folder (AC100), so a new note can be a second note. A skipped file at another path
+        # `mactrack_id` of a skipped note with a read text (AC71, AC103, not UTF-8 text). hidden has
+        # the items whose snapshot path the scan did not find while the run skipped a folder: the
+        # user can have moved the note into a skipped folder (AC100), so a new note can be a second
+        # note. hidden also has the items whose snapshot path has the file name of a skipped note
+        # with no read text (AC98, AC99): the user can have moved that note. Each other skipped file
         # does not hide a note, so the run makes a deleted note again (AC124). An item of kept or hidden whose note the run found at another path is updated
         # at that path (AC13); for example, a course folder that became a link after a move (AC63).
         kept, hidden = set(), set()
@@ -1785,7 +1802,7 @@ def _run(dirs, view, set_override, create_item, snapshot_path, snap, state, mark
                     continue
                 if _under(path, skipped):
                     kept.add(it["id"])
-                elif skipped_dirs and path not in files:
+                elif path not in files and (skipped_dirs or path[-1] in skipped_names):
                     hidden.add(it["id"])
         for mid in skipped_ids:
             it = item_of(mid)

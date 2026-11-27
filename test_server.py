@@ -9070,9 +9070,9 @@ def test_bridge_symlinks():
         reads = []
         real_read = zn.read_note
 
-        def read_note(dir_fd, name, path=None):
+        def read_note(dir_fd, name, path=None, loose=None):
             reads.append(tuple(path))
-            return real_read(dir_fd, name, path)
+            return real_read(dir_fd, name, path, loose)
 
         with replace_attr(zn, "read_note", read_note), record_calls("open") as opens, capture_log() as log:
             result = b.run()
@@ -12142,6 +12142,53 @@ def test_bridge_new_item_after_adopted_delete():
             assert b.run().error is False
         assert "user deleted" not in log.text(), log.text()
         assert note_fields(b.bridge / "MATH 1ZA3" / "Own new.md")["mactrack_id"] == [str(new)]
+
+
+# MCT-003 review 2 fix 2 (AC98, AC99, AC103, AC105) — a note that the user moves and that the run
+# then skips does not give its item a second note. For a skip with a read text (AC103, not UTF-8),
+# read_loose() gives the `mactrack_id`, also under a new file name. For a skip with no read (a hard
+# link, a note above MAX_NOTE_BYTES), a skipped file with the file name of the snapshot path stops
+# the new note; a skipped file with another name does not stop the remake of a deleted note (AC124)
+def test_bridge_moved_skipped_note():
+    from sources import zennotes as zn
+
+    for change in ("large", "link", "utf8", "changing"):
+        with bridge_env() as b:
+            b.ingest("avenue", BR_TASKS[:2])
+            assert b.run().error is False
+            folder = b.bridge / "MATH 1ZA3"
+            (folder / "sub").mkdir()
+            name = "Task 1.md" if change in ("large", "link") else "Renamed.md"
+            moved = folder / "sub" / name
+            os.rename(task_note(b, 1), moved)
+            if change == "large":
+                with open(moved, "ab") as f:
+                    f.write(b"x" * (zn.MAX_NOTE_BYTES + 1))
+            elif change == "link":
+                os.link(moved, b.base / "twin.md")
+            elif change == "utf8":
+                with open(moved, "ab") as f:
+                    f.write(b"fake-\xff\xfe\n")
+            # A skipped file with another name: the deleted note of Task 2 comes back (AC124).
+            big = user_note(folder / "Big.md", "---\ntitle: fake-big\n---\n")
+            with open(big, "ab") as f:
+                f.write(b"x" * (zn.MAX_NOTE_BYTES + 1))
+            task_note(b, 2).unlink()
+            data = moved.read_bytes()
+
+            def grow(dir_fd, n):
+                if n == name:
+                    with open(moved, "ab") as f:
+                        f.write(b"y\n")
+            for _ in range(2):
+                with replace_attr(zn, "_after_read", grow if change == "changing" else None), \
+                        capture_log() as log:
+                    assert b.run().error is False, (change, log.text())
+                assert md_files(b.bridge) == ["MATH 1ZA3/Big.md", "MATH 1ZA3/MATH 1ZA3.md",
+                                              "MATH 1ZA3/Task 2.md", f"MATH 1ZA3/sub/{name}"], (change, md_files(b.bridge))
+                if change != "changing":
+                    assert moved.read_bytes() == data, change
+            assert note_fields(task_note(b, 2))["mactrack_id"] == [str(b.ids()["k2"])], change
 
 
 if __name__ == "__main__":
