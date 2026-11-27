@@ -1535,8 +1535,8 @@ def _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids, skipped_names):
     goes into skipped with one log line. A folder that the run cannot open also goes into
     skipped_dirs. For a skipped note with a read text (AC71, AC103, not UTF-8 text), skipped_ids gets
     its `mactrack_id` from read_loose(), so its item keeps the note also with no snapshot record or
-    after a move (AC105). For a skipped note with no read text (for example AC98, AC99),
-    skipped_names gets its file name."""
+    after a move (AC105). For a skipped note with no read text (for example AC98, AC99), or with no
+    `mactrack_id` that read_loose() can find, skipped_names gets its file name."""
     notes = []
     for f in found.files:
         if not f.name.endswith(".md"):
@@ -1555,7 +1555,7 @@ def _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids, skipped_names):
             mid = first(read_loose(loose[0]).get("mactrack_id", [])) if loose else None
             if mid:
                 skipped_ids.append(mid)
-            elif not loose:
+            else:
                 skipped_names.add(f.name)
             continue
         try:
@@ -1566,6 +1566,8 @@ def _read_notes(dirs, found, skipped, skipped_dirs, skipped_ids, skipped_names):
             mid = first(read_loose(note.text).get("mactrack_id", []))
             if mid:
                 skipped_ids.append(mid)
+            else:
+                skipped_names.add(f.name)
             continue
         notes.append({"path": f.path, "text": note.text, "fields": fields, "fenced": fenced, "st": note.st})
     return notes

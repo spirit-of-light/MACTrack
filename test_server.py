@@ -12222,17 +12222,19 @@ def test_bridge_new_item_after_adopted_delete():
 # then skips does not give its item a second note. For a skip with a read text (AC103, not UTF-8),
 # read_loose() gives the `mactrack_id`, also under a new file name. For a skip with no read (a hard
 # link, a note above MAX_NOTE_BYTES), a skipped file with the file name of the snapshot path stops
-# the new note; a skipped file with another name does not stop the remake of a deleted note (AC124)
+# the new note; a skipped file with another name does not stop the remake of a deleted note (AC124).
+# Review 3 fix 4: a skip with a read text but no `mactrack_id` that read_loose() can find also stops
+# the new note by its file name
 def test_bridge_moved_skipped_note():
     from sources import zennotes as zn
 
-    for change in ("large", "link", "utf8", "changing"):
+    for change in ("large", "link", "utf8", "changing", "noid-utf8", "noid-frontmatter"):
         with bridge_env() as b:
             b.ingest("avenue", BR_TASKS[:2])
             assert b.run().error is False
             folder = b.bridge / "MATH 1ZA3"
             (folder / "sub").mkdir()
-            name = "Task 1.md" if change in ("large", "link") else "Renamed.md"
+            name = "Task 1.md" if change in ("large", "link", "noid-utf8", "noid-frontmatter") else "Renamed.md"
             moved = folder / "sub" / name
             os.rename(task_note(b, 1), moved)
             if change == "large":
@@ -12243,6 +12245,10 @@ def test_bridge_moved_skipped_note():
             elif change == "utf8":
                 with open(moved, "ab") as f:
                     f.write(b"fake-\xff\xfe\n")
+            elif change == "noid-utf8":
+                moved.write_bytes(b"---\ntags: [task]\ntitle: fake-\xff\n---\n")
+            elif change == "noid-frontmatter":
+                moved.write_bytes(b"---\ntags: [task]\ntitle: |\n  fake-block\n---\n")
             # A skipped file with another name: the deleted note of Task 2 comes back (AC124).
             big = user_note(folder / "Big.md", "---\ntitle: fake-big\n---\n")
             with open(big, "ab") as f:
