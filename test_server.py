@@ -12109,6 +12109,30 @@ def test_items_id_autoincrement():
     server.create_schema(str(empty))
     rows_, sql, _, check = schema_dump(empty)
     assert "AUTOINCREMENT" in sql.upper() and check == "ok" and rows_["sqlite_sequence"] == [("items", 0)], rows_
+    # Review 3 fix 5: the migration makes a custom index and a trigger of the old table again.
+    own = d / "own.db"
+    old_db(own)
+    c = sqlite3.connect(own)
+    c.executescript("""
+        CREATE INDEX fake_idx ON items(course, title);
+        CREATE TABLE fake_log(id INTEGER);
+        CREATE TRIGGER fake_trg AFTER INSERT ON items BEGIN INSERT INTO fake_log VALUES (NEW.id); END;
+    """)
+    c.close()
+
+    def extras(path):
+        c = sqlite3.connect(path)
+        try:
+            return sorted(c.execute("SELECT type, name, sql FROM sqlite_master WHERE tbl_name = 'items' "
+                                    "AND type IN ('index', 'trigger') AND sql IS NOT NULL"))
+        finally:
+            c.close()
+    before = extras(own)
+    assert [r[1] for r in before] == ["fake_idx", "fake_trg"], before
+    server.create_schema(str(own))
+    assert "AUTOINCREMENT" in schema_dump(own)[1].upper() and extras(own) == before
+    new_id = server.create_item(str(own), {"course": "MATH 1ZA3", "title": "Own 6"})
+    assert schema_dump(own)[0]["fake_log"] == [(new_id,)]
     # The startup of --sync and of --zennotes migrates an old database.
     with bridge_env():
         for argv in (["--sync"], ["--zennotes"]):
