@@ -995,7 +995,9 @@ def migrate_items(c):
     set sqlite_sequence of `items` to the maximum id. The other tables do not change. The function
     examines the table again in the transaction, so a second call, also from a second process, does
     nothing. If the old table has a column that ITEMS_COLUMNS does not have, the function writes one
-    log line and keeps the old table."""
+    log line and keeps the old table. The function does not support a view on items, or a trigger of
+    a different table that uses items: SQLite then stops the rename, the transaction rolls back, and
+    the error goes to the caller. The project makes no such view or trigger."""
     if _autoincrement(c):
         return
     level, c.isolation_level = c.isolation_level, None
