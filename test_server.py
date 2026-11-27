@@ -12120,6 +12120,56 @@ def test_items_id_autoincrement():
     shutil.rmtree(d, ignore_errors=True)
 
 
+class FailAt:
+    """A connection for migrate_items() that raises an error before the first statement that starts
+    with `at`. With end=True, it ends the transaction first, as SQLITE_FULL can do."""
+
+    def __init__(self, c, at, end=False):
+        self.c, self.at, self.end = c, at, end
+
+    def __getattr__(self, name):
+        return getattr(self.c, name)
+
+    def __setattr__(self, name, value):
+        if name == "isolation_level":
+            self.c.isolation_level = value
+        else:
+            object.__setattr__(self, name, value)
+
+    def execute(self, sql, *args):
+        if sql.startswith(self.at):
+            if self.end:
+                self.c.execute("ROLLBACK")
+            raise sqlite3.OperationalError("fake-failure")
+        return self.c.execute(sql, *args)
+
+
+# MCT-003 review 3 fix 3 (AC130) — a failure in the migration keeps the old table and its rows,
+# and the first error goes to the caller, also when the error ended the transaction
+def test_items_migrate_failure():
+    import server
+
+    d = Path(tempfile.mkdtemp(dir=TEST_HOME))
+    for n, (at, end) in enumerate([("DROP TABLE items", False), ("ALTER TABLE", False),
+                                   ("INSERT INTO items_new", True)]):
+        db = d / f"old-{n}.db"
+        old_db(db)
+        before = schema_dump(db)
+        c = sqlite3.connect(db)
+        try:
+            server.migrate_items(FailAt(c, at, end))
+            raise AssertionError("no error")
+        except sqlite3.OperationalError as e:
+            assert str(e) == "fake-failure", (at, e)
+        finally:
+            c.close()
+        assert schema_dump(db) == before, at
+        # The next start migrates the database.
+        server.create_schema(str(db))
+        assert "AUTOINCREMENT" in schema_dump(db)[1].upper(), at
+    shutil.rmtree(d, ignore_errors=True)
+
+
 # MCT-003 review 2 fix 1 (AC104, AC129) — an adopted item that the user deletes on the page does not
 # give its id to a new item: the new item gets its own note, and the run writes no line of a deleted
 # note for it

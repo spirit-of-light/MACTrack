@@ -1019,7 +1019,10 @@ def migrate_items(c):
                 c.execute("INSERT INTO sqlite_sequence (name, seq) SELECT 'items', COALESCE(MAX(id), 0) FROM items")
             c.execute("COMMIT")
         except BaseException:
-            c.execute("ROLLBACK")
+            # An error such as SQLITE_FULL can end the transaction. Then a ROLLBACK gives a second
+            # error that hides the first error.
+            if c.in_transaction:
+                c.execute("ROLLBACK")
             raise
     finally:
         c.isolation_level = level
