@@ -281,7 +281,9 @@ def write_atomic(dir_fd, name, text, new=False, expect=None, mtimes=None):
 name gets the permission bits of the old file, so a note with mode 0600 keeps it. expect is the
 stat result of the read of the file (Note.st), or None. Just before the rename, a file whose st_ino,
 st_size or st_mtime_ns is not the same as in expect gives ChangedError: a program (for example the
-editor of the user) saved the file after the read, and the rename does not remove that save. On each error, the
+editor of the user) saved the file after the read, and the rename does not remove that save. A file that
+is not there just before the rename also gives ChangedError: the user deleted it after the read, and
+the rename does not make it again (AC123, AC124). On each error, the
     temporary file is removed and the error goes to the caller. The text keeps its line ends."""
     _check_name(name)
     if _before_write is not None:
@@ -318,7 +320,11 @@ editor of the user) saved the file after the read, and the rename does not remov
             os.unlink(temp, dir_fd=dir_fd)
         else:
             if expect is not None:
-                now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                try:
+                    now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    # The user deleted the file after the read: the next run handles the delete.
+                    raise ChangedError(errno.ENOENT, "the file went away after the read") from None
                 if (now.st_ino, now.st_size, now.st_mtime_ns) != (
                         expect.st_ino, expect.st_size, expect.st_mtime_ns):
                     raise ChangedError(errno.EAGAIN, "the file changed after the read")

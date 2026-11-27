@@ -12191,6 +12191,36 @@ def test_bridge_moved_skipped_note():
             assert note_fields(task_note(b, 2))["mactrack_id"] == [str(b.ids()["k2"])], change
 
 
+# MCT-003 review 2 fix 3 (AC123, AC124) — a note that the user deletes after the read and before the
+# write is a skip with the log line of a changed note, not an error of the run; the run makes no file
+# at its name, and the next run handles the delete: it makes the note of the site item again
+def test_bridge_delete_before_write():
+    from sources import zennotes as zn
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:2])
+        assert b.run().error is False
+        note = task_note(b, 1)
+
+        def remove(dir_fd, name):
+            if name == "Task 1.md":
+                note.unlink()
+        b.ingest("avenue", [dict(t, weight=5) for t in BR_TASKS[:2]])
+        with replace_attr(zn, "_before_write", remove), capture_log() as log:
+            result = b.run()
+        assert result.error is False, log.text()
+        assert result.written == ["MATH 1ZA3/Task 2.md"], result.written
+        assert log_lines(log, "'MATH 1ZA3/Task 1.md'") == [
+            "zennotes: skipped note 'MATH 1ZA3/Task 1.md', it changed after the read; the next run reads it again"
+        ], log.text()
+        assert not note.exists() and bridge_temps(b.bridge) == []
+        with capture_log() as log:
+            assert b.run().error is False, log.text()
+        fields = note_fields(note)
+        assert fields["mactrack_id"] == [str(b.ids()["k1"])] and fields["weight"] == ["5"], fields
+        assert md_files(b.bridge) == ["MATH 1ZA3/MATH 1ZA3.md", "MATH 1ZA3/Task 1.md", "MATH 1ZA3/Task 2.md"]
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]:
