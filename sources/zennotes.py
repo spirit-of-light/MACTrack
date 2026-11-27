@@ -34,7 +34,7 @@ task, event, tag or link in them.
 The snapshot (AC88, AC90, AC106, AC107, plan decision 3): load_snapshot() reads zennotes.json in
 the state directory and gives one of the states `ok`, `absent`, `bad` and `foreign`. save_snapshot()
 writes it with `version` 1 and mode 0600, through a temporary file and a rename. push_mt() keeps the
-current MACTrack value and up to two earlier values of each shared key.
+current MACTrack value and up to five earlier values of each shared key (F6).
 
 This module does not import server.py, and uses the standard library only (MCT-001 AC1).
 A reason from config() contains no value of a variable, so a log line with it shows no path.
