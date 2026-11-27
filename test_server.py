@@ -11780,10 +11780,10 @@ def test_bridge_new_note_at_deleted_path():
         assert md_files(folder) == ["MATH 1ZA3.md", "Mine.md"], md_files(folder)
 
 
-# MCT-003 review fix 3 (AC14) — SQLite gives the id of a deleted row with the highest id to the next
-# row; after a run marked the record of the deleted item, the new item with the same id does not get
-# the old note: it gets a new note in its own course folder, and the old note keeps
-# `mactrack_missing: true` and its values
+# MCT-003 review fix 3 (AC14) — a database from before the AUTOINCREMENT migration (review 2 fix 1)
+# gave the id of a deleted row with the highest id to the next row; after a run marked the record of
+# the deleted item, the new item with the same id does not get the old note: it gets a new note in
+# its own course folder, and the old note keeps `mactrack_missing: true` and its values
 def test_bridge_reused_id():
     import server
 
@@ -11797,7 +11797,13 @@ def test_bridge_reused_id():
         before = own.read_bytes()
         assert note_fields(own)["mactrack_missing"] == ["true"]
         new = server.create_item(str(b.db), {"course": "PHYS 1D03", "title": "Other lab", "weight": 7})
-        assert new == old, (new, old)  # the precondition: SQLite gave the same id again
+        # The precondition: the new item has the same id, as an old database gave it. The schema now
+        # has AUTOINCREMENT, so the test gives the id itself.
+        assert new != old, (new, old)
+        with sqlite3.connect(b.db) as c:
+            c.execute("UPDATE items SET id = ? WHERE id = ?", (old, new))
+        c.close()
+        new = old
         with capture_log() as log:
             assert b.run().error is False
         assert own.read_bytes() == before
@@ -12010,6 +12016,132 @@ def test_bridge_not_regular_at_write():
             assert log_lines(log, "'MATH 1ZA3/Task 1.md'") == [
                 "zennotes: skipped note 'MATH 1ZA3/Task 1.md', not a regular file"], (kind, log.text())
             assert target.read_text() == "fake-target\n" and bridge_temps(b.bridge) == [], kind
+
+
+# The items table of the schema before MCT-003 review 2 fix 1: INTEGER PRIMARY KEY with no
+# AUTOINCREMENT, so SQLite can give the id of a deleted row with the highest id to a new row.
+OLD_SCHEMA = """
+CREATE TABLE IF NOT EXISTS items(
+  id INTEGER PRIMARY KEY, course TEXT, source TEXT, source_id TEXT, title TEXT, kind TEXT,
+  due TEXT, weight REAL, done INTEGER, mark REAL, out_of REAL, url TEXT, progress TEXT,
+  closed INTEGER, missing INTEGER DEFAULT 0, overridden TEXT DEFAULT '{}',
+  UNIQUE(source, source_id));
+CREATE TABLE IF NOT EXISTS courses(code TEXT PRIMARY KEY, weights TEXT);
+CREATE TABLE IF NOT EXISTS status(source TEXT PRIMARY KEY, status TEXT, error TEXT, synced_at TEXT);
+"""
+
+
+def schema_dump(db):
+    """Give the rows of each table of db (also sqlite_sequence), the SQL of the items table and its
+    indexes, and the integrity check result."""
+    c = sqlite3.connect(db)
+    try:
+        tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        rows_ = {t: c.execute(f'SELECT * FROM "{t}" ORDER BY 1').fetchall() for t in tables}
+        sql = c.execute("SELECT sql FROM sqlite_master WHERE name = 'items'").fetchone()[0]
+        indexes = sorted(r[1] for r in c.execute("PRAGMA index_list(items)"))
+        check = c.execute("PRAGMA integrity_check").fetchone()[0]
+        return rows_, sql, indexes, check
+    finally:
+        c.close()
+
+
+def old_db(path):
+    """Make a database with the old schema at path, with synced rows, overrides, manual items, a
+    deleted manual item, courses and a status. Give the id of each manual item that stays."""
+    import server
+
+    c = sqlite3.connect(path)
+    c.executescript(OLD_SCHEMA)
+    c.close()
+    server.ingest(str(path), {"source": "avenue", "status": "ok", "items": BR_ITEMS[:2],
+                              "weights": [{"course": "MATH 1ZA3", "name": "fake-cat", "value": "10"}]})
+    first_id = min(server.course_view(str(path))["items"], key=lambda i: i["id"])["id"]
+    assert server.set_override(str(path), first_id, {"weight": 9, "done": True}, origin="zennotes")
+    kept = [server.create_item(str(path), {"course": "MATH 1ZA3", "title": f"Own {n}", "weight": n})
+            for n in (1, 2)]
+    gone = server.create_item(str(path), {"course": "MATH 1ZA3", "title": "Own 3"})
+    assert server.delete_item(str(path), gone) is True
+    return kept
+
+
+# MCT-003 review 2 fix 1 — items.id is INTEGER PRIMARY KEY AUTOINCREMENT, so a new item never gets
+# the id of a deleted item. create_schema() rebuilds the items table of an old database once, in one
+# transaction, with the same rows, ids and columns, the UNIQUE index and the sqlite_sequence value
+# of the maximum id; the other tables do not change; a second call changes nothing. The startup of
+# --sync and --zennotes also does the rebuild.
+def test_items_id_autoincrement():
+    import server
+
+    d = Path(tempfile.mkdtemp(dir=TEST_HOME))
+    # A new database gets AUTOINCREMENT, and a delete of the highest id gives no reuse.
+    new_db = d / "new.db"
+    server.create_schema(str(new_db))
+    assert "AUTOINCREMENT" in schema_dump(new_db)[1].upper()
+    one = server.create_item(str(new_db), {"course": "MATH 1ZA3", "title": "Own 1"})
+    assert server.delete_item(str(new_db), one) is True
+    assert server.create_item(str(new_db), {"course": "MATH 1ZA3", "title": "Own 2"}) > one
+    # An old database migrates with identical rows in each table.
+    db = d / "old.db"
+    kept = old_db(db)
+    before_rows, before_sql, before_indexes, _ = schema_dump(db)
+    assert "AUTOINCREMENT" not in before_sql.upper() and "sqlite_sequence" not in before_rows
+    server.create_schema(str(db))
+    rows_, sql, indexes, check = schema_dump(db)
+    assert "AUTOINCREMENT" in sql.upper() and check == "ok", (sql, check)
+    max_id = max(r[0] for r in before_rows["items"])
+    assert rows_.pop("sqlite_sequence") == [("items", max_id)]
+    assert rows_ == before_rows, (rows_, before_rows)
+    assert len(indexes) == len(before_indexes) == 1, (indexes, before_indexes)
+    assert [r[0] for r in rows_["items"] if r[2] == "manual"] == kept
+    # A second call changes nothing.
+    server.create_schema(str(db))
+    assert schema_dump(db) == (dict(rows_, sqlite_sequence=[("items", max_id)]), sql, indexes, "ok")
+    # A delete of the highest id and a new item give a new id.
+    assert server.delete_item(str(db), kept[-1]) is True
+    assert server.create_item(str(db), {"course": "MATH 1ZA3", "title": "Own 4"}) > kept[-1]
+    assert server.create_item(str(db), {"course": "MATH 1ZA3", "title": "Own 5"}) > max_id
+    # An old database with no item migrates with the sequence value 0.
+    empty = d / "empty.db"
+    c = sqlite3.connect(empty)
+    c.executescript(OLD_SCHEMA)
+    c.close()
+    server.create_schema(str(empty))
+    rows_, sql, _, check = schema_dump(empty)
+    assert "AUTOINCREMENT" in sql.upper() and check == "ok" and rows_["sqlite_sequence"] == [("items", 0)], rows_
+    # The startup of --sync and of --zennotes migrates an old database.
+    with bridge_env():
+        for argv in (["--sync"], ["--zennotes"]):
+            other = d / f"cli-{argv[0][2:]}.db"
+            old_db(other)
+            with capture_log():
+                cli(argv, other, fake_sync(ALL_OK))
+            assert "AUTOINCREMENT" in schema_dump(other)[1].upper(), argv
+    shutil.rmtree(d, ignore_errors=True)
+
+
+# MCT-003 review 2 fix 1 (AC104, AC129) — an adopted item that the user deletes on the page does not
+# give its id to a new item: the new item gets its own note, and the run writes no line of a deleted
+# note for it
+def test_bridge_new_item_after_adopted_delete():
+    import server
+
+    with bridge_env() as b:
+        b.ingest("avenue", BR_TASKS[:1])
+        assert b.run().error is False
+        mine = user_note(b.bridge / "MATH 1ZA3" / "Mine.md", "---\ntags: [task]\ntitle: fake-mine\n---\n")
+        with capture_log():
+            assert b.run().error is False
+        adopted = int(note_fields(mine)["mactrack_id"][0])
+        assert server.delete_item(str(b.db), adopted) is True
+        with capture_log():
+            assert b.run().error is False
+        new = server.create_item(str(b.db), {"course": "MATH 1ZA3", "title": "Own new"})
+        assert new != adopted, new
+        with capture_log() as log:
+            assert b.run().error is False
+        assert "user deleted" not in log.text(), log.text()
+        assert note_fields(b.bridge / "MATH 1ZA3" / "Own new.md")["mactrack_id"] == [str(new)]
 
 
 if __name__ == "__main__":

@@ -41,12 +41,16 @@ DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 log = logging.getLogger("mactrack")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS items(
-  id INTEGER PRIMARY KEY, course TEXT, source TEXT, source_id TEXT, title TEXT, kind TEXT,
+# AUTOINCREMENT: SQLite never gives the id of a deleted row to a new row, so a new item never gets
+# the note or the snapshot record of a deleted item (MCT-003 AC104, AC129). The items table is
+# ITEMS_COLUMNS in SCHEMA, and migrate_items() uses it for the rebuild of an old table.
+ITEMS_COLUMNS = """(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, course TEXT, source TEXT, source_id TEXT, title TEXT, kind TEXT,
   due TEXT, weight REAL, done INTEGER, mark REAL, out_of REAL, url TEXT, progress TEXT,
   closed INTEGER, missing INTEGER DEFAULT 0, overridden TEXT DEFAULT '{}',
-  UNIQUE(source, source_id));
+  UNIQUE(source, source_id))"""
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS items{ITEMS_COLUMNS};
 CREATE TABLE IF NOT EXISTS courses(code TEXT PRIMARY KEY, weights TEXT);
 CREATE TABLE IF NOT EXISTS status(source TEXT PRIMARY KEY, status TEXT, error TEXT, synced_at TEXT);
 """
@@ -970,9 +974,55 @@ class Server(ThreadingHTTPServer):
 
 
 def create_schema(db):
+    """Make the tables of SCHEMA that are not in db, and rebuild an old items table (migrate_items())."""
     c = sqlite3.connect(db)
-    c.executescript(SCHEMA)
-    c.close()
+    try:
+        c.executescript(SCHEMA)
+        migrate_items(c)
+    finally:
+        c.close()
+
+
+def _autoincrement(c):
+    sql = c.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items'").fetchone()[0]
+    return "AUTOINCREMENT" in sql.upper()
+
+
+def migrate_items(c):
+    """Rebuild an items table with no AUTOINCREMENT (a database from before MCT-003 review 2) as
+    ITEMS_COLUMNS, in one transaction: make the new table, copy each row with its id and its columns,
+    drop the old table, rename the new table, make each index and trigger of the old table again, and
+    set sqlite_sequence of `items` to the maximum id. The other tables do not change. The function
+    examines the table again in the transaction, so a second call, also from a second process, does
+    nothing."""
+    if _autoincrement(c):
+        return
+    level, c.isolation_level = c.isolation_level, None
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            if not _autoincrement(c):
+                extra = [r[0] for r in c.execute(
+                    "SELECT sql FROM sqlite_master WHERE tbl_name = 'items' AND type IN ('index', 'trigger') "
+                    "AND sql IS NOT NULL")]
+                c.execute("DROP TABLE IF EXISTS items_new")
+                c.execute("CREATE TABLE items_new" + ITEMS_COLUMNS)
+                new = [r[1] for r in c.execute("PRAGMA table_info(items_new)")]
+                cols = ", ".join(f'"{n}"' for n in (r[1] for r in c.execute("PRAGMA table_info(items)"))
+                                 if n in new)
+                c.execute(f"INSERT INTO items_new ({cols}) SELECT {cols} FROM items")
+                c.execute("DROP TABLE items")
+                c.execute("ALTER TABLE items_new RENAME TO items")
+                for sql in extra:
+                    c.execute(sql)
+                c.execute("DELETE FROM sqlite_sequence WHERE name IN ('items', 'items_new')")
+                c.execute("INSERT INTO sqlite_sequence (name, seq) SELECT 'items', COALESCE(MAX(id), 0) FROM items")
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+    finally:
+        c.isolation_level = level
 
 
 def make_server(addr=ADDR, db=HERE / "tracker.db", token=HERE / "token.txt", frontend=FRONTEND,
